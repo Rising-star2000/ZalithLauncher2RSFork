@@ -27,7 +27,7 @@ import com.movtery.zalithlauncher.utils.logging.Logger
 private const val TAG = "LaunchDiagnosticsTracker"
 private const val KEY_BACKEND_LAUNCH_HISTORY = "backendLaunchHistory"
 private const val KEY_TRACKER_SCHEMA_VERSION = "backendLaunchHistorySchemaVersion"
-private const val TRACKER_SCHEMA_VERSION = 3
+private const val TRACKER_SCHEMA_VERSION = 4
 
 @Keep
 data class BackendLaunchRecord(

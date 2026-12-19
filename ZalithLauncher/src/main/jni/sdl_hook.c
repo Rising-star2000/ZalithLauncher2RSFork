@@ -450,44 +450,99 @@ static EGLBoolean proxyEglSwapBuffers(EGLDisplay dpy, void *surface) {
     return ok;
 }
 
-// --- MobileGlues glShaderSource OIT 兼容 ---
-// Minecraft 26.3 的 oit_add_transmittance.glsl 对 fragment out 数组 coeff[attachmentIndex]
-// 使用了非常量下标，被 ANGLE/Mali 的 GLSL ES 3.20 编译器拒绝。
-// 仅对解析自 libmobileglues.so 的 glShaderSource 生效，其余渲染器零开销透传。
+// --- MobileGlues glShaderSource Fragment Output Array 兼容 ---
+// Minecraft 26.3 的 OIT 着色器（经 shaderc + SPIRV-Cross 转译后）可能对 fragment out 数组
+// 使用非常量下标，被 ANGLE/Mali 的 GLSL ES 3.20 编译器拒绝。
+// 仅对解析自 libmobileglues.so（或在 MobileGlues 模式下解析自 libSimpleFPEWrapper.so）的
+// glShaderSource 生效，其余渲染器零开销透传。
 typedef void (*glShaderSource_t)(uint32_t shader, int count, const char *const *string, const int *length);
+typedef void (*glGetShaderiv_t)(uint32_t shader, uint32_t pname, int *params);
 typedef void *(*eglGetProcAddress_t)(const char *proc);
 
+#define GL_SHADER_TYPE_ENUM 0x8B4F
+#define GL_FRAGMENT_SHADER_ENUM 0x8B30
+
 static glShaderSource_t sOrigMgGlShaderSource = NULL;
+static glGetShaderiv_t sOrigMgGlGetShaderiv = NULL;
 static eglGetProcAddress_t sOrigMgEglGetProcAddress = NULL;
-static unsigned int sOitPatchedCount = 0;
+static bool sLoggedProxyActive = false;
+static unsigned int sFragOutPatchedCount = 0;
+static unsigned int sFragOutUnrewrittenLogs = 0;
 
 static bool isMobileGluesSymbol(void *addr) {
     if (addr == NULL) return false;
     Dl_info info;
     if (dladdr(addr, &info) == 0 || info.dli_fname == NULL) return false;
-    return strstr(info.dli_fname, "libmobileglues") != NULL;
+    if (strstr(info.dli_fname, "libmobileglues") != NULL) return true;
+    if (isMobileGluesEgl() && strstr(info.dli_fname, "libSimpleFPEWrapper") != NULL) return true;
+    return false;
+}
+
+static void resolveMgGlGetShaderiv(void *shaderSourceAddr) {
+    if (sOrigMgGlGetShaderiv != NULL || shaderSourceAddr == NULL) return;
+    Dl_info info;
+    if (dladdr(shaderSourceAddr, &info) == 0 || info.dli_fname == NULL) return;
+    void *lib = dlopen(info.dli_fname, RTLD_NOLOAD);
+    if (lib == NULL) return;
+    void *sym = dlsym(lib, "glGetShaderiv");
+    if (sym != NULL) {
+        sOrigMgGlGetShaderiv = (glGetShaderiv_t) sym;
+        LOG_TO_I("SDL_Hook: resolved glGetShaderiv %p from %s", sym, info.dli_fname);
+    } else {
+        LOG_TO_W("SDL_Hook: glGetShaderiv not found in %s; falling back to gl_Position check", info.dli_fname);
+    }
 }
 
 static void proxy_glShaderSource(uint32_t shader, int count, const char *const *string, const int *length) {
     if (sOrigMgGlShaderSource == NULL) return;
-    if (count <= 0 || string == NULL || !gl_shader_compat_chunks_may_need_oit(count, string, length)) {
+
+    int shaderType = 0;
+    if (sOrigMgGlGetShaderiv != NULL) {
+        sOrigMgGlGetShaderiv(shader, GL_SHADER_TYPE_ENUM, &shaderType);
+    }
+
+    if (!sLoggedProxyActive) {
+        sLoggedProxyActive = true;
+        LOG_TO_I("SDL_Hook: proxy_glShaderSource active (first shader=%u, type=0x%x)", shader, (unsigned int) shaderType);
+    }
+
+    if (shaderType != 0 && shaderType != GL_FRAGMENT_SHADER_ENUM) {
         sOrigMgGlShaderSource(shader, count, string, length);
         return;
     }
+
+    if (count <= 0 || string == NULL || !gl_shader_compat_chunks_may_need_frag_out_fix(count, string, length)) {
+        sOrigMgGlShaderSource(shader, count, string, length);
+        return;
+    }
+
     size_t concatLen = 0;
     char *concat = gl_shader_compat_concat_chunks(count, string, length, &concatLen);
     if (concat == NULL) {
         sOrigMgGlShaderSource(shader, count, string, length);
         return;
     }
+
+    if (shaderType == 0 && strstr(concat, "gl_Position") != NULL) {
+        free(concat);
+        sOrigMgGlShaderSource(shader, count, string, length);
+        return;
+    }
+
     size_t patchedLen = 0;
-    int attachments = 0;
-    char *patched = gl_shader_compat_rewrite_oit(concat, concatLen, &patchedLen, &attachments);
+    GlShaderCompatStats stats;
+    char *patched = gl_shader_compat_rewrite_frag_out_arrays(concat, concatLen, &patchedLen, &stats);
     if (patched != NULL) {
-        sOitPatchedCount++;
-        if (sOitPatchedCount <= 5) {
-            LOG_TO_I("SDL_Hook: patched OIT fragment output array loop (shader=%u, attachments=%d, total=%u)",
-                     shader, attachments, sOitPatchedCount);
+        sFragOutPatchedCount++;
+        if (sFragOutPatchedCount <= 5) {
+            LOG_TO_I("SDL_Hook: rewrote fragment output array indexing (shader=%u, arrays=%d, first=%s[%d], rewrites=%d, total=%u)",
+                     shader, stats.fragOutArrayCount, stats.firstArrayName, stats.firstArraySize,
+                     stats.rewriteCount, sFragOutPatchedCount);
+        }
+        if (stats.unrewrittenDynamicRefs > 0 && sFragOutUnrewrittenLogs < 5) {
+            sFragOutUnrewrittenLogs++;
+            LOG_TO_W("SDL_Hook: fragment shader %u still has %d unrewritten dynamic ref(s): %s",
+                     shader, stats.unrewrittenDynamicRefs, stats.firstUnrewrittenSnippet);
         }
         const char *patchedConst = patched;
         int patchedIntLen = (int) patchedLen;
@@ -496,6 +551,17 @@ static void proxy_glShaderSource(uint32_t shader, int count, const char *const *
         free(concat);
         return;
     }
+
+    if (stats.fragOutArrayCount > 0 && sFragOutUnrewrittenLogs < 5) {
+        sFragOutUnrewrittenLogs++;
+        LOG_TO_W("SDL_Hook: fragment shader %u declares %d out array(s) (first=%s[%d]) with 0 rewrites (unrewrittenDynamic=%d)",
+                 shader, stats.fragOutArrayCount, stats.firstArrayName, stats.firstArraySize,
+                 stats.unrewrittenDynamicRefs);
+        if (stats.unrewrittenDynamicRefs > 0) {
+            LOG_TO_W("SDL_Hook: unrewritten snippet (shader=%u): %s", shader, stats.firstUnrewrittenSnippet);
+        }
+    }
+
     free(concat);
     sOrigMgGlShaderSource(shader, count, string, length);
 }
@@ -507,6 +573,7 @@ static void *maybeWrapGlShaderSource(const char *name, void *resolved) {
         if (sOrigMgGlShaderSource == NULL) {
             sOrigMgGlShaderSource = (glShaderSource_t) resolved;
             LOG_TO_I("SDL_Hook: wrapping MobileGlues glShaderSource %p for MC 26.3 OIT compat", resolved);
+            resolveMgGlGetShaderiv(resolved);
         }
         return (void *) proxy_glShaderSource;
     }
