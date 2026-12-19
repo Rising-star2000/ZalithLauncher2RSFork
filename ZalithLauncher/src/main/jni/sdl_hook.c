@@ -6,6 +6,7 @@
 #include "environ/environ.h"
 #include "utils.h"
 #include "logger/logger.h"
+#include "gl_shader_compat.h"
 #include "sdl_hook.h"
 
 #include <bytehook.h>
@@ -45,6 +46,7 @@ SDL_Window *SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags fl
 SDL_Window *SDL_CreateWindowWithProperties(uint32_t props);
 void SDL_DestroyWindow(SDL_Window *window);
 void *SDL_EGL_GetProcAddress(const char *proc);
+void *SDL_GL_GetProcAddress(const char *proc);
 
 // SDL 路径下通过 EGL 交换代理统计帧率
 void calculateFPS(void);
@@ -75,6 +77,7 @@ DECL_DLSYM(SDL_CreateWindow)
 DECL_DLSYM(SDL_CreateWindowWithProperties)
 DECL_DLSYM(SDL_DestroyWindow)
 DECL_DLSYM(SDL_EGL_GetProcAddress)
+DECL_DLSYM(SDL_GL_GetProcAddress)
 
 typedef void *EGLDisplay;
 typedef void *EGLConfig;
@@ -447,7 +450,76 @@ static EGLBoolean proxyEglSwapBuffers(EGLDisplay dpy, void *surface) {
     return ok;
 }
 
-// bytehook 与 dlsym 两条解析路径共用 EGL 代理
+// --- MobileGlues glShaderSource OIT 兼容 ---
+// Minecraft 26.3 的 oit_add_transmittance.glsl 对 fragment out 数组 coeff[attachmentIndex]
+// 使用了非常量下标，被 ANGLE/Mali 的 GLSL ES 3.20 编译器拒绝。
+// 仅对解析自 libmobileglues.so 的 glShaderSource 生效，其余渲染器零开销透传。
+typedef void (*glShaderSource_t)(uint32_t shader, int count, const char *const *string, const int *length);
+typedef void *(*eglGetProcAddress_t)(const char *proc);
+
+static glShaderSource_t sOrigMgGlShaderSource = NULL;
+static eglGetProcAddress_t sOrigMgEglGetProcAddress = NULL;
+static unsigned int sOitPatchedCount = 0;
+
+static bool isMobileGluesSymbol(void *addr) {
+    if (addr == NULL) return false;
+    Dl_info info;
+    if (dladdr(addr, &info) == 0 || info.dli_fname == NULL) return false;
+    return strstr(info.dli_fname, "libmobileglues") != NULL;
+}
+
+static void proxy_glShaderSource(uint32_t shader, int count, const char *const *string, const int *length) {
+    if (sOrigMgGlShaderSource == NULL) return;
+    if (count <= 0 || string == NULL || !gl_shader_compat_chunks_may_need_oit(count, string, length)) {
+        sOrigMgGlShaderSource(shader, count, string, length);
+        return;
+    }
+    size_t concatLen = 0;
+    char *concat = gl_shader_compat_concat_chunks(count, string, length, &concatLen);
+    if (concat == NULL) {
+        sOrigMgGlShaderSource(shader, count, string, length);
+        return;
+    }
+    size_t patchedLen = 0;
+    int attachments = 0;
+    char *patched = gl_shader_compat_rewrite_oit(concat, concatLen, &patchedLen, &attachments);
+    if (patched != NULL) {
+        sOitPatchedCount++;
+        if (sOitPatchedCount <= 5) {
+            LOG_TO_I("SDL_Hook: patched OIT fragment output array loop (shader=%u, attachments=%d, total=%u)",
+                     shader, attachments, sOitPatchedCount);
+        }
+        const char *patchedConst = patched;
+        int patchedIntLen = (int) patchedLen;
+        sOrigMgGlShaderSource(shader, 1, &patchedConst, &patchedIntLen);
+        free(patched);
+        free(concat);
+        return;
+    }
+    free(concat);
+    sOrigMgGlShaderSource(shader, count, string, length);
+}
+
+static void *maybeWrapGlShaderSource(const char *name, void *resolved) {
+    if (name != NULL && strcmp(name, "glShaderSource") == 0 &&
+        resolved != NULL && resolved != (void *) proxy_glShaderSource &&
+        isMobileGluesSymbol(resolved)) {
+        if (sOrigMgGlShaderSource == NULL) {
+            sOrigMgGlShaderSource = (glShaderSource_t) resolved;
+            LOG_TO_I("SDL_Hook: wrapping MobileGlues glShaderSource %p for MC 26.3 OIT compat", resolved);
+        }
+        return (void *) proxy_glShaderSource;
+    }
+    return resolved;
+}
+
+static void *proxy_mgEglGetProcAddress(const char *proc) {
+    if (sOrigMgEglGetProcAddress == NULL) return NULL;
+    void *r = sOrigMgEglGetProcAddress(proc);
+    return maybeWrapGlShaderSource(proc, r);
+}
+
+// bytehook 与 dlsym 两条解析路径共用 EGL / MobileGlues glShaderSource 代理
 static void *injectEglProxy(const char *name, void *resolved) {
     if (name == NULL) return resolved;
     if (strcmp(name, "eglGetError") == 0) {
@@ -462,6 +534,15 @@ static void *injectEglProxy(const char *name, void *resolved) {
     } else if (strcmp(name, "eglSwapBuffers") == 0) {
         if (resolved != NULL && sOrigEglSwapBuffers == NULL) sOrigEglSwapBuffers = (eglSwapBuffers_t) resolved;
         if (sOrigEglSwapBuffers != NULL && resolved != (void *) proxyEglSwapBuffers) resolved = (void *) proxyEglSwapBuffers;
+    } else if (strcmp(name, "eglGetProcAddress") == 0) {
+        if (resolved != NULL && resolved != (void *) proxy_mgEglGetProcAddress && isMobileGluesSymbol(resolved)) {
+            if (sOrigMgEglGetProcAddress == NULL) {
+                sOrigMgEglGetProcAddress = (eglGetProcAddress_t) resolved;
+            }
+            resolved = (void *) proxy_mgEglGetProcAddress;
+        }
+    } else if (strcmp(name, "glShaderSource") == 0) {
+        resolved = maybeWrapGlShaderSource(name, resolved);
     }
     return resolved;
 }
@@ -476,6 +557,14 @@ static void *custom_SDL_LoadFunction_Func(void *handle, const char *name) {
 // SDL_EGL_GetProcAddress 可能绕过 SDL_LoadFunction，因此单独注入代理
 static void *custom_SDL_EGLGetProcAddress_Func(const char *proc) {
     void *r = BYTEHOOK_CALL_PREV(custom_SDL_EGLGetProcAddress_Func, SDL_EGL_GetProcAddress_t, proc);
+    BYTEHOOK_POP_STACK();
+    if (proc == NULL || r == NULL) return r;
+    return injectEglProxy(proc, r);
+}
+
+// SDL_GL_GetProcAddress 解析出的 GL 函数同样注入 MobileGlues glShaderSource 兼容代理
+static void *custom_SDL_GLGetProcAddress_Func(const char *proc) {
+    void *r = BYTEHOOK_CALL_PREV(custom_SDL_GLGetProcAddress_Func, SDL_GL_GetProcAddress_t, proc);
     BYTEHOOK_POP_STACK();
     if (proc == NULL || r == NULL) return r;
     return injectEglProxy(proc, r);
@@ -770,6 +859,7 @@ typedef SDL_Window *(*sdlGetWindowFromID_t)(uint32_t);
 typedef void *(*sdlLoadObject_t)(const char *);
 typedef void *(*sdlLoadFunction_t)(void *, const char *);
 typedef void *(*sdlEglGetProcAddress_t)(const char *);
+typedef void *(*sdlGlGetProcAddress_t)(const char *);
 typedef void (*sdlUnloadObject_t)(void *);
 
 static sdlInitSubSystem_t realSdlInitSubSystem = NULL;
@@ -781,6 +871,7 @@ static sdlGetWindowFromID_t realSdlGetWindowFromID = NULL;
 static sdlLoadObject_t realSdlLoadObject = NULL;
 static sdlLoadFunction_t realSdlLoadFunction = NULL;
 static sdlEglGetProcAddress_t realSdlEglGetProcAddress = NULL;
+static sdlGlGetProcAddress_t realSdlGlGetProcAddress = NULL;
 static sdlUnloadObject_t realSdlUnloadObject = NULL;
 
 static bool proxy_SDL_InitSubSystem(SDL_InitFlags flags) {
@@ -867,6 +958,10 @@ static void *proxy_SDL_EGL_GetProcAddress(const char *proc) {
     return injectEglProxy(proc, realSdlEglGetProcAddress(proc));
 }
 
+static void *proxy_SDL_GL_GetProcAddress(const char *proc) {
+    return injectEglProxy(proc, realSdlGlGetProcAddress(proc));
+}
+
 static void proxy_SDL_UnloadObject(void *handle) {
     const char *vkptr = getenv("VULKAN_PTR");
     if (vkptr != NULL && vkptr[0] != '\0') {
@@ -887,17 +982,18 @@ void create_sdl_hooks(bytehook_stub_t (*bytehook_hook_all_p)(const char *callee_
     bytehook_stub_t stub_SDL_CreateWindowWithProperties = bytehook_hook_all_p(NULL, "SDL_CreateWindowWithProperties", &custom_SDL_CreateWindowWithProperties_Func, NULL, NULL);
     // SDL_LoadFunction 的 EGL 解析结果注入兼容代理
     bytehook_stub_t stub_SDL_LoadFunction = bytehook_hook_all_p(NULL, "SDL_LoadFunction", &custom_SDL_LoadFunction_Func, NULL, NULL);
-    // 覆盖可能绕过 SDL_LoadFunction 的 EGL 解析入口
+    // 覆盖可能绕过 SDL_LoadFunction 的 EGL / GL 解析入口
     bytehook_stub_t stub_SDL_EGLGetProcAddress = bytehook_hook_all_p(NULL, "SDL_EGL_GetProcAddress", &custom_SDL_EGLGetProcAddress_Func, NULL, NULL);
+    bytehook_stub_t stub_SDL_GLGetProcAddress = bytehook_hook_all_p(NULL, "SDL_GL_GetProcAddress", &custom_SDL_GLGetProcAddress_Func, NULL, NULL);
     // Vulkan 加载器一致性：SDL 侧改用启动器重定向的加载器句柄
     bytehook_stub_t stub_SDL_LoadObject = bytehook_hook_all_p(NULL, "SDL_LoadObject", &custom_SDL_LoadObject_Func, NULL, NULL);
     bytehook_stub_t stub_SDL_UnloadObject = bytehook_hook_all_p(NULL, "SDL_UnloadObject", &custom_SDL_UnloadObject_Func, NULL, NULL);
     // 跟踪主窗口销毁并配合逻辑引用计数
     bytehook_stub_t stub_SDL_DestroyWindow = bytehook_hook_all_p(NULL, "SDL_DestroyWindow", &custom_SDL_DestroyWindow_Func, NULL, NULL);
-    LOG_TO_I("SDL_Hook: Successfully initialized SDL hooks, stubs: InitSubSystem=%p GetWindowFromEvent=%p GetWindowFromID=%p LoadFunction=%p EGLGetProcAddress=%p CreateWindow=%p CreateWindowWithProps=%p LoadObject=%p UnloadObject=%p DestroyWindow=%p", stub_SDL_InitSubSystem, stub_SDL_GetWindowFromEvent, stub_SDL_GetWindowFromID, stub_SDL_LoadFunction, stub_SDL_EGLGetProcAddress, stub_SDL_CreateWindow, stub_SDL_CreateWindowWithProperties, stub_SDL_LoadObject, stub_SDL_UnloadObject, stub_SDL_DestroyWindow);
+    LOG_TO_I("SDL_Hook: Successfully initialized SDL hooks, stubs: InitSubSystem=%p GetWindowFromEvent=%p GetWindowFromID=%p LoadFunction=%p EGLGetProcAddress=%p GLGetProcAddress=%p CreateWindow=%p CreateWindowWithProps=%p LoadObject=%p UnloadObject=%p DestroyWindow=%p", stub_SDL_InitSubSystem, stub_SDL_GetWindowFromEvent, stub_SDL_GetWindowFromID, stub_SDL_LoadFunction, stub_SDL_EGLGetProcAddress, stub_SDL_GLGetProcAddress, stub_SDL_CreateWindow, stub_SDL_CreateWindowWithProperties, stub_SDL_LoadObject, stub_SDL_UnloadObject, stub_SDL_DestroyWindow);
 }
 
-// 将 dlsym 解析出的 SDL 符号替换为代理；NULL 表示不拦截
+// 将 dlsym 解析出的 SDL / MobileGlues 符号替换为代理；NULL 表示不拦截
 void *sdlDlsymProxy(const char *symbol, void *real) {
     if (strcmp(symbol, "SDL_InitSubSystem") == 0) {
         if (realSdlInitSubSystem == NULL) realSdlInitSubSystem = (sdlInitSubSystem_t) real;
@@ -935,9 +1031,26 @@ void *sdlDlsymProxy(const char *symbol, void *real) {
         if (realSdlEglGetProcAddress == NULL) realSdlEglGetProcAddress = (sdlEglGetProcAddress_t) real;
         return (void *) proxy_SDL_EGL_GetProcAddress;
     }
+    if (strcmp(symbol, "SDL_GL_GetProcAddress") == 0) {
+        if (realSdlGlGetProcAddress == NULL) realSdlGlGetProcAddress = (sdlGlGetProcAddress_t) real;
+        return (void *) proxy_SDL_GL_GetProcAddress;
+    }
     if (strcmp(symbol, "SDL_UnloadObject") == 0) {
         if (realSdlUnloadObject == NULL) realSdlUnloadObject = (sdlUnloadObject_t) real;
         return (void *) proxy_SDL_UnloadObject;
+    }
+    if (strcmp(symbol, "eglGetProcAddress") == 0) {
+        if (real != NULL && real != (void *) proxy_mgEglGetProcAddress && isMobileGluesSymbol(real)) {
+            if (sOrigMgEglGetProcAddress == NULL) {
+                sOrigMgEglGetProcAddress = (eglGetProcAddress_t) real;
+            }
+            return (void *) proxy_mgEglGetProcAddress;
+        }
+        return NULL;
+    }
+    if (strcmp(symbol, "glShaderSource") == 0) {
+        void *wrapped = maybeWrapGlShaderSource(symbol, real);
+        return wrapped != real ? wrapped : NULL;
     }
     return NULL;
 }
