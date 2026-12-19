@@ -257,6 +257,36 @@ object MobileGluesRenderer : ConfigurableRenderer {
         return config.environment + ("MG_DIR_PATH" to mgDir.absolutePath)
     }
 
+    override fun getConfiguredEnv(
+        config: ResolvedRendererConfig,
+        version: com.movtery.zalithlauncher.game.version.installed.Version,
+        userExplicitKeys: Set<String>
+    ): Map<String, String> {
+        val mgDir = File(PathManager.DIR_FILES_PRIVATE, "mobileglues")
+        val gpuProfile = com.movtery.zalithlauncher.utils.device.DeviceGpuProfile.detect()
+        val maliProfile = version.getMaliOptimizationProfile()
+        val mcVersion = version.getVersionInfo()?.minecraftVersion
+        val effectiveFields = com.movtery.zalithlauncher.game.renderer.backend.MaliOptimizationProfile
+            .applyMobileGluesDefaults(
+                fields = config.jsonFields,
+                userExplicitKeys = userExplicitKeys,
+                profile = maliProfile,
+                gpuProfile = gpuProfile,
+                mcVersion = mcVersion
+            )
+        if (maliProfile.isActiveFor(gpuProfile)) {
+            Logger.info(
+                TAG,
+                "Applied Mali profile (${maliProfile.resolveFor(gpuProfile)}) for ${gpuProfile.summary()} " +
+                    "(enableANGLE=${effectiveFields["enableANGLE"]?.asString()}, " +
+                    "depthFix=${effectiveFields["angleDepthClearFixMode"]?.asString()}, " +
+                    "cache=${effectiveFields["maxGlslCacheSize"]?.asString()})"
+            )
+        }
+        writeMobileGluesConfig(mgDir, effectiveFields)
+        return config.environment + ("MG_DIR_PATH" to mgDir.absolutePath)
+    }
+
     override fun getDlopenLibrary(): Lazy<List<String>> = lazy { emptyList() }
 
     override fun getRendererLibrary(): String = "libmobileglues.so"

@@ -108,8 +108,11 @@ class GameLauncher(
      * 初始化渲染器设置、自定义配置
      */
     suspend fun initRendererConfig() {
-        if (!Renderers.isCurrentRendererValid()) {
-            val renderer = Renderers.setCurrentRenderer(version.getRenderer())
+        val targetRendererId = version.effectiveRendererId ?: version.getRenderer()
+        if (!Renderers.isCurrentRendererValid() ||
+            Renderers.getCurrentRenderer().getUniqueIdentifier() != targetRendererId
+        ) {
+            val renderer = Renderers.setCurrentRenderer(targetRendererId)
             version.setRendererInfo(renderer.getRendererName(), renderer is Plugin)
         }
 
@@ -169,12 +172,17 @@ class GameLauncher(
 
         initLwjglComponent(activity, detectLwjglVersion(gameManifest))
 
-        return launchGame(
+        val exitCode = launchGame(
             screenSize = screenSize,
             clientJar = clientJar,
             javaRuntime = javaRuntime,
             customArgs = customArgs,
         )
+        version.effectiveBackendKey?.let { key ->
+            com.movtery.zalithlauncher.game.renderer.backend.LaunchDiagnosticsTracker
+                .recordLaunchExit(version.getVersionName(), key, exitCode)
+        }
+        return exitCode
     }
 
     override fun MutableMap<String, String>.putJavaArgs() {
@@ -204,11 +212,13 @@ class GameLauncher(
     override fun initEnv(screenSize: IntSize): MutableMap<String, String> {
         val envMap = super.initEnv(screenSize)
 
-        val driver = DriverPluginManager.getDriver(version.getDriver())
+        val effectiveDriverId = version.effectiveDriverId ?: version.getDriver()
+        val driver = DriverPluginManager.getDriver(effectiveDriverId)
+        val preferSystemDriver = version.effectivePreferSystemDriver ?: version.isZinkPreferSystemDriverEnabled()
         envMap["DRIVER_PATH"] = driver.path
         envMap["DRIVER_LIB"] = driver.lib
         envMap["DRIVER_GPU"] = driver.gpu.id
-        envMap["POJAV_ZINK_PREFER_SYSTEM_DRIVER"] = if (version.isZinkPreferSystemDriverEnabled()) "1" else "0"
+        envMap["POJAV_ZINK_PREFER_SYSTEM_DRIVER"] = if (preferSystemDriver) "1" else "0"
 
         checkAndUsedJSPH(envMap, runtime)
         version.getVersionInfo()?.loaderInfos?.forEach { info ->
@@ -254,6 +264,14 @@ class GameLauncher(
         if (Renderers.isCurrentRendererValid()) {
             args.add("-Dorg.lwjgl.opengl.libname=${getGameRendererLibrary(version, configuredRenderer)}")
         }
+        val glesCaps = com.movtery.zalithlauncher.utils.device.OpenGlesChecker.checkCapabilities()
+        val gpuProfile = com.movtery.zalithlauncher.utils.device.DeviceGpuProfile.detect(glesCaps)
+        val maliJvmArgs = com.movtery.zalithlauncher.game.renderer.backend.MaliOptimizationProfile
+            .recommendedJvmArgs(version.getMaliOptimizationProfile(), gpuProfile, args)
+        if (maliJvmArgs.isNotEmpty()) {
+            args.addAll(maliJvmArgs)
+            appendInfo("Mali profile JVM tuning applied: ${maliJvmArgs.joinToString(" ")}")
+        }
     }
 
     private suspend fun launchGame(
@@ -271,11 +289,12 @@ class GameLauncher(
 
         disableSplash(gameDirPath)
 
+        val effectiveApi = version.effectiveGraphicsApi ?: version.getGraphicsApi()
         version.getVersionInfo()?.let { versionInfo ->
             if (
                 versionInfo.hasLoader(ModLoader.NEOFORGE) &&
                 !versionInfo.minecraftVersion.isLowerVer("26.2") &&
-                version.getGraphicsApi() != GraphicsApi.OPENGL
+                effectiveApi != GraphicsApi.OPENGL
             ) {
                 // Vulkan 与 FML 早期窗口的交接尚不兼容
                 disableFmlEarlyWindow(gameDirPath)
@@ -351,6 +370,21 @@ class GameLauncher(
         appendInfo("Custom Java arguments: $javaArguments")
         appendInfo("Java Runtime: $javaRuntime")
         appendInfo("Account: ${usingAccount.username} (${usingAccount.accountType})")
+
+        val glesCaps = com.movtery.zalithlauncher.utils.device.OpenGlesChecker.checkCapabilities()
+        val gpuProfile = com.movtery.zalithlauncher.utils.device.DeviceGpuProfile.detect(glesCaps)
+        val maliProfile = version.getMaliOptimizationProfile()
+        appendTitle("Graphics Diagnostics")
+        appendInfo("GPU Profile: ${gpuProfile.summary()} (MediaTek=${gpuProfile.isMediaTek}, Mali-G615=${gpuProfile.isMaliG615})")
+        appendInfo("OpenGL ES: ${glesCaps?.version ?: "unavailable"} (GLSL=${glesCaps?.shadingLanguageVersion ?: "n/a"}, multiDrawIndirect=${glesCaps?.supportsMultiDrawIndirect}, bufferStorage=${glesCaps?.supportsBufferStorage})")
+        appendInfo("Backend Mode: ${version.getBackendSelectionMode()}")
+        appendInfo("Resolved Backend: ${version.effectiveBackendName ?: renderer.getRendererName()} (API=${version.effectiveGraphicsApi ?: version.getGraphicsApi()})")
+        version.effectiveBackendReason?.let { appendInfo("Backend Reason: $it") }
+        if (version.effectiveUsedFallback) {
+            appendInfo("Fallback Active: ${version.effectiveFallbackReason ?: "yes"}")
+        }
+        appendInfo("Mali Profile: $maliProfile (effective=${maliProfile.resolveFor(gpuProfile)})")
+        appendInfo("SFPEW Enabled: ${isSfpewEnabledFor(renderer, version, configuredRenderer)}")
     }
 
     /**

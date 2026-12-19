@@ -280,7 +280,7 @@ fun RendererSettingsScreen(
 
                     ListSettingsCard(
                         modifier = Modifier.fillMaxWidth(),
-                        position = CardPosition.Bottom,
+                        position = CardPosition.Middle,
                         unit = RendererSettings.graphicsApi,
                         items = GraphicsApi.entries,
                         title = stringResource(R.string.settings_game_graphics_api_title),
@@ -293,6 +293,46 @@ fun RendererSettingsScreen(
                             }
                         }
                     )
+
+                    ListSettingsCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        position = CardPosition.Middle,
+                        unit = RendererSettings.backendSelectionMode,
+                        items = com.movtery.zalithlauncher.game.renderer.backend.BackendSelectionMode.entries,
+                        title = stringResource(R.string.settings_renderer_backend_mode_title),
+                        summary = stringResource(RendererSettings.backendSelectionMode.state.summaryRes),
+                        getItemText = { stringResource(it.displayNameRes) }
+                    )
+
+                    ListSettingsCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        position = CardPosition.Middle,
+                        unit = RendererSettings.maliOptimizationProfile,
+                        items = com.movtery.zalithlauncher.game.renderer.backend.MaliOptimizationProfile.entries,
+                        title = stringResource(R.string.settings_renderer_mali_profile_title),
+                        summary = stringResource(RendererSettings.maliOptimizationProfile.state.summaryRes),
+                        getItemText = { stringResource(it.displayNameRes) }
+                    )
+
+                    var showDiagnosticsDialog by remember { mutableStateOf(false) }
+                    SettingsCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        position = CardPosition.Bottom,
+                        onClick = { showDiagnosticsDialog = true }
+                    ) {
+                        TitleAndSummary(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(all = 16.dp),
+                            title = stringResource(R.string.settings_renderer_diagnostics_title),
+                            summary = stringResource(R.string.settings_renderer_diagnostics_summary)
+                        )
+                    }
+                    if (showDiagnosticsDialog) {
+                        GraphicsDiagnosticsDialog(
+                            onDismissRequest = { showDiagnosticsDialog = false }
+                        )
+                    }
                 }
             }
 

@@ -31,6 +31,8 @@ import com.movtery.zalithlauncher.context.GlobalContext
 import com.movtery.zalithlauncher.game.launch.LogName
 import com.movtery.zalithlauncher.game.path.getVersionsHome
 import com.movtery.zalithlauncher.game.renderer.SimpleRendererInfo
+import com.movtery.zalithlauncher.game.renderer.backend.BackendSelectionMode
+import com.movtery.zalithlauncher.game.renderer.backend.MaliOptimizationProfile
 import com.movtery.zalithlauncher.game.support.touch_controller.VibrationHandler
 import com.movtery.zalithlauncher.path.PathManager
 import com.movtery.zalithlauncher.setting.ControlSettings
@@ -91,6 +93,21 @@ class Version(
      * 是否检测到自实现 FPE 模拟的模组
      */
     var fpeEmulatorModDetected: Boolean = false,
+    /**
+     * 启动前后端管理器解析出的运行时覆盖（仅本次启动有效，不改写用户保存配置）
+     */
+    var effectiveRendererId: String? = null,
+    var effectiveDriverId: String? = null,
+    var effectiveGraphicsApi: GraphicsApi? = null,
+    var effectivePreferSystemDriver: Boolean? = null,
+    var effectiveBackendKey: String? = null,
+    var effectiveBackendName: String? = null,
+    var effectiveBackendReason: String? = null,
+    var effectiveUsedFallback: Boolean = false,
+    var effectiveFallbackReason: String? = null,
+    var detectedHasFabricApi: Boolean = false,
+    var detectedHasSodium: Boolean = false,
+    var detectedHasIris: Boolean = false,
 ): Parcelable {
     /**
      * 当前版本是否被置顶
@@ -236,6 +253,12 @@ class Version(
     fun getDriver(): String = versionConfig.driver.getValueOrDefault(RendererSettings.vulkanDriver.getValue())
 
     fun getGraphicsApi(): GraphicsApi = versionConfig.graphicsApi ?: RendererSettings.graphicsApi.getValue()
+
+    fun getBackendSelectionMode(): BackendSelectionMode =
+        versionConfig.backendSelectionMode ?: RendererSettings.backendSelectionMode.getValue()
+
+    fun getMaliOptimizationProfile(): MaliOptimizationProfile =
+        versionConfig.maliOptimizationProfile ?: RendererSettings.maliOptimizationProfile.getValue()
 
     fun getControlPath(): File? = versionConfig.control
         .getValueOrDefault(ControlSettings.controlLayout.getValue())

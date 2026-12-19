@@ -3246,4 +3246,24 @@
     <string name="note_weaver_room_size">Room size</string>
     <!-- Parameter slider in the NoteWeaver reverb effect -->
     <string name="note_weaver_damping">Damping</string>
+    <string name="settings_renderer_backend_mode_title">Graphics Backend Selection</string>
+    <string name="settings_renderer_backend_mode_auto">Auto (Recommended)</string>
+    <string name="settings_renderer_backend_mode_auto_summary">Automatically detect GPU/Vulkan/OpenGL ES capabilities and select a verified compatible backend with automatic fallback</string>
+    <string name="settings_renderer_backend_mode_manual">Manual</string>
+    <string name="settings_renderer_backend_mode_manual_summary">Use your manually chosen graphics API, renderer, and Vulkan driver with compatibility warnings</string>
+    <string name="settings_renderer_mali_profile_title">MediaTek / Mali Optimization Profile</string>
+    <string name="settings_renderer_mali_profile_auto">Auto</string>
+    <string name="settings_renderer_mali_profile_auto_summary">Automatically apply Balanced Mali compatibility and shader fixes on ARM Mali / Immortalis GPUs</string>
+    <string name="settings_renderer_mali_profile_balanced">Balanced</string>
+    <string name="settings_renderer_mali_profile_balanced_summary">ANGLE-on-Vulkan, depth clear fix, Mali-safe MultiDraw order, 64 MiB shader cache, and G1GC frame pacing</string>
+    <string name="settings_renderer_mali_profile_performance">Performance</string>
+    <string name="settings_renderer_mali_profile_performance_summary">Balanced Mali compatibility fixes plus 128 MiB shader cache, FSR1 Quality preset, and G1GC frame pacing</string>
+    <string name="settings_renderer_mali_profile_off">Off</string>
+    <string name="settings_renderer_mali_profile_off_summary">Disable Mali-specific compatibility defaults and use upstream renderer defaults</string>
+    <string name="settings_renderer_diagnostics_title">Graphics Compatibility Diagnostics</string>
+    <string name="settings_renderer_diagnostics_summary">Inspect GPU, Vulkan, OpenGL ES capabilities, backend evaluation matrix, and copy a full diagnostic report</string>
+    <string name="settings_renderer_diagnostics_copy">Copy Report</string>
+    <string name="settings_renderer_diagnostics_copied">Graphics diagnostic report copied to clipboard</string>
+    <string name="settings_renderer_diagnostics_reset_fallback">Reset Fallback</string>
+    <string name="settings_renderer_diagnostics_history_cleared">Backend fallback history cleared</string>
 </resources>

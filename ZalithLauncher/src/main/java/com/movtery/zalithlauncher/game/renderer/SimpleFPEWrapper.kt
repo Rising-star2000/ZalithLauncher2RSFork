@@ -20,9 +20,11 @@ package com.movtery.zalithlauncher.game.renderer
 
 import com.movtery.zalithlauncher.game.plugin.Plugin
 import com.movtery.zalithlauncher.game.version.installed.Version
+import com.movtery.zalithlauncher.game.version.installed.utils.isLowerVer
 import com.movtery.zalithlauncher.game.version.mod.LocalMod
 import com.movtery.zalithlauncher.game.version.mod.isEnabled
 import com.movtery.zalithlauncher.path.PathManager
+import com.movtery.zalithlauncher.utils.device.normalizeMcVersion
 import com.movtery.zalithlauncher.utils.logging.Logger
 
 private const val TAG = "SimpleFPEWrapper"
@@ -31,6 +33,15 @@ private const val TAG = "SimpleFPEWrapper"
  * @return 获取 SimpleFPEWrapper 原生库的绝对路径
  */
 fun getSfpewLibraryPath(): String = "${PathManager.DIR_NATIVE_LIB}/libSimpleFPEWrapper.so"
+
+/**
+ * Minecraft 1.17+ 已移除 OpenGL 固定管线（FPE），26.3+ 进一步迁移到 SDL3 + RenderPearl；
+ * 在这些现代版本上挂载 SFPEW 会拦截核心 EGL/着色器调用并引发黑屏或编译异常。
+ */
+fun shouldAutoBypassSfpewForVersion(mcVersion: String?): Boolean {
+    if (mcVersion.isNullOrBlank()) return false
+    return !normalizeMcVersion(mcVersion).isLowerVer("1.17")
+}
 
 /**
  * @return 判断启动 [version] 时是否已为 [renderer] 配置 SFPEW
@@ -47,15 +58,21 @@ fun isSfpewConfiguredFor(renderer: RendererInterface, version: Version): Boolean
  * 判断启动 [version] 时是否应启用 SFPEW
  *
  * [launchConfig] 为启动前解析好的渲染器配置，其开关声明优先于渲染器默认
- * 版本中存在 FPE 模拟模组时禁用兼容层，避免功能冲突
+ * 版本中存在 FPE 模拟模组或属于现代核心管线版本（1.17+）时禁用兼容层，避免冲突
  */
 fun isSfpewEnabledFor(
     renderer: RendererInterface,
     version: Version,
     launchConfig: RendererLaunchConfig? = null
-): Boolean =
-    !version.fpeEmulatorModDetected &&
-        (launchConfig?.sfpewLayerEnabled ?: isSfpewConfiguredFor(renderer, version))
+): Boolean {
+    if (version.fpeEmulatorModDetected) return false
+    val mcVersion = version.getVersionInfo()?.minecraftVersion
+    if (shouldAutoBypassSfpewForVersion(mcVersion)) {
+        Logger.info(TAG, "Auto-bypassing SFPEW compatibility layer for modern Minecraft $mcVersion")
+        return false
+    }
+    return launchConfig?.sfpewLayerEnabled ?: isSfpewConfiguredFor(renderer, version)
+}
 
 /**
  * 检测 [mods] 中已启用的 FPE 模拟模组

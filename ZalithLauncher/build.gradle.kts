@@ -314,6 +314,26 @@ android {
     }
 }
 
+val unitTestGameAssetsDir = layout.buildDirectory.dir("generated/unitTestGameAssets")
+val syncUnitTestGameAssets by tasks.registering(org.gradle.api.tasks.Sync::class) {
+    from(file("src/main/assets/game"))
+    into(unitTestGameAssetsDir.map { it.dir("assets/game") })
+}
+
+android.sourceSets.named("test") {
+    resources.srcDir(unitTestGameAssetsDir.get().asFile)
+}
+
+tasks.configureEach {
+    if (name.startsWith("process") && name.endsWith("UnitTestJavaRes")) {
+        dependsOn(syncUnitTestGameAssets)
+    }
+}
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    dependsOn(syncUnitTestGameAssets)
+}
+
 androidComponents {
     onVariants { variant ->
         variant.outputs.forEach { output ->

@@ -37,7 +37,8 @@ static bool checkDriverGpuFamily(const char* vendor, const char* renderer, const
     if (!vendor || !renderer)
         return false;
     if (gpu_family && strcmp(gpu_family, "mali") == 0)
-        return strcmp(vendor, "ARM") == 0 && strstr(renderer, "Mali") != NULL;
+        return strcmp(vendor, "ARM") == 0 &&
+               (strstr(renderer, "Mali") != NULL || strstr(renderer, "Immortalis") != NULL);
     if (gpu_family && strcmp(gpu_family, "any") == 0)
         return true;
     return strcmp(vendor, "Qualcomm") == 0 && strstr(renderer, "Adreno") != NULL;

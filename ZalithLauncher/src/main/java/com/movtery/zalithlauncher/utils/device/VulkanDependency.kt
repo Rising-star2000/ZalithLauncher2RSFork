@@ -113,6 +113,23 @@ data class McVersionRange(
 }
 
 /**
+ * Minecraft 版本区间 [from, exclusiveEnd)，包含起始版本，不包含排他上界
+ */
+data class McVersionUntil(
+    val from: String,
+    override val exclusiveEnd: String,
+    override val displayText: String = "$from-26.3.x"
+) : McVersionSpan {
+    override val since: String
+        get() = from
+
+    override fun contains(mcVersion: String): Boolean {
+        val version = normalizeMcVersion(mcVersion)
+        return !version.isLowerVer(from) && version.isLowerVer(exclusiveEnd)
+    }
+}
+
+/**
  * 不封顶的 Minecraft 版本范围，自起始版本起（含）直至最新
  */
 data class McVersionOnward(override val since: String) : McVersionSpan {
@@ -125,6 +142,28 @@ data class McVersionOnward(override val since: String) : McVersionSpan {
         return !normalizeMcVersion(mcVersion).isLowerVer(since)
     }
 }
+
+/**
+ * 分类诊断 Vulkan 不兼容原因：区分 API 版本过低、驱动缺失扩展、硬件不支持特性与 KHR/EXT 别名差异
+ */
+enum class VulkanFailureCategory(val displayName: String) {
+    NONE("Supported"),
+    API_VERSION_TOO_LOW("API version too low"),
+    MISSING_DRIVER_EXTENSION("Missing driver extension"),
+    UNSUPPORTED_HARDWARE_FEATURE("Unsupported hardware feature"),
+    CORE_ALIAS_MISMATCH("Core / alias mismatch"),
+    LAUNCHER_INTEGRATION_ERROR("Launcher integration error")
+}
+
+/**
+ * 单个 Vulkan 依赖的诊断条目
+ */
+data class VulkanDiagnosticIssue(
+    val name: String,
+    val level: VulkanDependencyLevel,
+    val category: VulkanFailureCategory,
+    val detail: String
+)
 
 /**
  * 对单个 Vulkan 功能/扩展的包装
@@ -161,6 +200,11 @@ class VulkanDependencyBuilder(private val name: String) {
     /** 标注 [from] 至 [to] 版本（含两端）依赖此条目 */
     fun requiredBetween(from: String, to: String) {
         requiredIn += McVersionRange(from, to)
+    }
+
+    /** 标注 [from] 起至 [exclusiveEnd) 之前（不含上界）依赖此条目，覆盖所有 patch 小版本 */
+    fun requiredBefore(from: String, exclusiveEnd: String, displayText: String) {
+        requiredIn += McVersionUntil(from, exclusiveEnd, displayText)
     }
 
     /** 标注自 [since] 版本起（含）依赖此条目 */
@@ -210,17 +254,19 @@ private fun vulkanDependency(name: String, block: VulkanDependencyBuilder.() -> 
  */
 object VulkanRequirements {
     /** 当前 Vulkan 检测器版本 */
-    const val VULKAN_REQUIREMENTS_VERSION = 1
+    const val VULKAN_REQUIREMENTS_VERSION = 2
     /** 首个提供 Vulkan 后端的 Minecraft 版本 */
     const val MIN_MC_VERSION = "26.2"
+    /** 放宽动态渲染/push descriptor 扩展要求的版本 */
+    const val RELAXED_EXTENSIONS_MC_VERSION = "26.4"
 
     /** 各版本依赖的 Vulkan 扩展 */
     val EXTENSIONS: List<VulkanDependency> = listOf(
         vulkanDependency("VK_KHR_dynamic_rendering") {
-            requiredBetween(MIN_MC_VERSION, "26.3")
+            requiredBefore(MIN_MC_VERSION, RELAXED_EXTENSIONS_MC_VERSION, "26.2-26.3.x")
         },
         vulkanDependency("VK_KHR_push_descriptor") {
-            requiredBetween(MIN_MC_VERSION, "26.3")
+            requiredBefore(MIN_MC_VERSION, RELAXED_EXTENSIONS_MC_VERSION, "26.2-26.3.x")
         },
         vulkanDependency("VK_KHR_synchronization2") { requiredFrom(MIN_MC_VERSION) },
         vulkanDependency("VK_EXT_vertex_attribute_divisor") { requiredFrom(MIN_MC_VERSION) },
@@ -244,7 +290,7 @@ object VulkanRequirements {
         vulkanDependency("hostQueryReset") { requiredFrom(MIN_MC_VERSION) },
         vulkanDependency("synchronization2") { requiredFrom(MIN_MC_VERSION) },
         vulkanDependency("dynamicRendering") {
-            requiredBetween(MIN_MC_VERSION, "26.3")
+            requiredBefore(MIN_MC_VERSION, RELAXED_EXTENSIONS_MC_VERSION, "26.2-26.3.x")
         },
         vulkanDependency("vertexAttributeInstanceRateDivisor") { requiredFrom(MIN_MC_VERSION) }
     )
@@ -273,7 +319,9 @@ data class VulkanDependencyStatus(
 data class VulkanSupport(
     val mcVersion: String,
     val extensionStatuses: List<VulkanDependencyStatus>,
-    val featureStatuses: List<VulkanDependencyStatus>
+    val featureStatuses: List<VulkanDependencyStatus>,
+    val apiVersionSupported: Boolean = true,
+    val diagnostics: List<VulkanDiagnosticIssue> = emptyList()
 ) {
     private val allStatuses: List<VulkanDependencyStatus>
         get() = extensionStatuses + featureStatuses
@@ -286,9 +334,13 @@ data class VulkanSupport(
     val missingOptional: List<VulkanDependencyStatus>
         get() = allStatuses.filter { it.level == VulkanDependencyLevel.OPTIONAL && !it.supported }
 
+    /** 缺失的必需依赖诊断列表 */
+    val requiredDiagnostics: List<VulkanDiagnosticIssue>
+        get() = diagnostics.filter { it.level == VulkanDependencyLevel.REQUIRED }
+
     /** 设备能否以 Vulkan 启动该版本 */
     val isSupported: Boolean
-        get() = missingRequired.isEmpty()
+        get() = apiVersionSupported && missingRequired.isEmpty()
 }
 
 /**
@@ -322,17 +374,63 @@ fun VulkanCapabilities.supports(dependency: VulkanDependency): Boolean {
 }
 
 /**
- * 评估设备对指定 Minecraft 版本的 Vulkan 支持情况
+ * 评估设备对指定 Minecraft 版本的 Vulkan 支持情况，并对每个缺失条目分类诊断
  */
 fun VulkanCapabilities.supportFor(mcVersion: String): VulkanSupport {
     fun statusOf(dependency: VulkanDependency): VulkanDependencyStatus {
         return VulkanDependencyStatus(dependency, dependency.levelAt(mcVersion), supports(dependency))
     }
 
+    val extStatuses = VulkanRequirements.EXTENSIONS.map(::statusOf)
+    val featStatuses = VulkanRequirements.FEATURES.map(::statusOf)
+    val diagnostics = buildList {
+        if (!isVersionSupported) {
+            add(
+                VulkanDiagnosticIssue(
+                    name = "Vulkan API >= 1.2",
+                    level = VulkanDependencyLevel.REQUIRED,
+                    category = VulkanFailureCategory.API_VERSION_TOO_LOW,
+                    detail = "Driver reports Vulkan $versionString; Minecraft $mcVersion Vulkan backend requires at least Vulkan 1.2."
+                )
+            )
+        }
+        extStatuses.filter { !it.supported && it.level != VulkanDependencyLevel.UNUSED }.forEach { status ->
+            val extName = status.dependency.name
+            val (category, detail) = when {
+                extName == "VK_EXT_vertex_attribute_divisor" && "VK_KHR_vertex_attribute_divisor" in extensions ->
+                    VulkanFailureCategory.CORE_ALIAS_MISMATCH to
+                        "Driver exposes VK_KHR_vertex_attribute_divisor (Vulkan 1.4 alias) instead of VK_EXT_vertex_attribute_divisor."
+                extName == "VK_KHR_dynamic_rendering" && isVulkan13OrHigher && features["dynamicRendering"] == true ->
+                    VulkanFailureCategory.CORE_ALIAS_MISMATCH to
+                        "Driver supports core Vulkan 1.3 dynamicRendering feature, but omits extension string VK_KHR_dynamic_rendering."
+                extName == "VK_KHR_synchronization2" && isVulkan13OrHigher && features["synchronization2"] == true ->
+                    VulkanFailureCategory.CORE_ALIAS_MISMATCH to
+                        "Driver supports core Vulkan 1.3 synchronization2 feature, but omits extension string VK_KHR_synchronization2."
+                else ->
+                    VulkanFailureCategory.MISSING_DRIVER_EXTENSION to
+                        "Driver (Vulkan $versionString) does not advertise required extension $extName."
+            }
+            add(VulkanDiagnosticIssue(extName, status.level, category, detail))
+        }
+        featStatuses.filter { !it.supported && it.level != VulkanDependencyLevel.UNUSED }.forEach { status ->
+            val featName = status.dependency.name
+            add(
+                VulkanDiagnosticIssue(
+                    name = featName,
+                    level = status.level,
+                    category = VulkanFailureCategory.UNSUPPORTED_HARDWARE_FEATURE,
+                    detail = "Physical device reports $featName = false (not supported by this GPU/driver)."
+                )
+            )
+        }
+    }
+
     return VulkanSupport(
         mcVersion = mcVersion,
-        extensionStatuses = VulkanRequirements.EXTENSIONS.map(::statusOf),
-        featureStatuses = VulkanRequirements.FEATURES.map(::statusOf)
+        extensionStatuses = extStatuses,
+        featureStatuses = featStatuses,
+        apiVersionSupported = isVersionSupported,
+        diagnostics = diagnostics
     )
 }
 

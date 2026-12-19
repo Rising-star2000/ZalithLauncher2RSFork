@@ -116,7 +116,7 @@ class GameHandler(
             set("overrideWidth", screenSize.width.toString())
             set("overrideHeight", screenSize.height.toString())
 
-            val graphicsApi = version.getGraphicsApi()
+            val graphicsApi = version.effectiveGraphicsApi ?: version.getGraphicsApi()
             val graphicsOption = "preferredGraphicsBackend"
             when (graphicsApi) {
                 GraphicsApi.DEFAULT, GraphicsApi.DEFAULT_OPENGL -> {
@@ -129,6 +129,14 @@ class GameHandler(
 
             loadLanguage(version.getVersionInfo()!!.minecraftVersion)
             save()
+        }
+
+        version.effectiveBackendKey?.let { key ->
+            com.movtery.zalithlauncher.game.renderer.backend.LaunchDiagnosticsTracker.recordLaunchStart(
+                versionName = version.getVersionName(),
+                backendKey = key,
+                backendName = version.effectiveBackendName ?: version.getRenderer()
+            )
         }
 
         super.execute(surface, screenSize, scope)
@@ -150,6 +158,12 @@ class GameHandler(
         if (!isGameRendering) {
             isGameRendering = true
             showGameInfo = false
+            version.effectiveBackendKey?.let { key ->
+                com.movtery.zalithlauncher.game.renderer.backend.LaunchDiagnosticsTracker.recordGraphicOutput(
+                    versionName = version.getVersionName(),
+                    backendKey = key
+                )
+            }
             //游戏已经开始渲染，如果日志状态为渲染前显示，则在这里关闭日志
             if (logState == LogState.SHOW_BEFORE_LOADING) {
                 logState = LogState.CLOSE

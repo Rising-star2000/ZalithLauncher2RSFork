@@ -18,10 +18,22 @@
 
 package com.movtery.zalithlauncher.setting
 
+import com.movtery.zalithlauncher.game.renderer.backend.BackendSelectionMode
+import com.movtery.zalithlauncher.game.renderer.backend.MaliOptimizationProfile
 import com.movtery.zalithlauncher.game.version.installed.GraphicsApi
 import com.movtery.zalithlauncher.setting.enums.ResolutionRule
 
 object RendererSettings : SettingsRegistry() {
+    /**
+     * 图形后端选择模式（自动兼容性检测 / 手动指定）
+     */
+    val backendSelectionMode = enumSetting("backendSelectionMode", BackendSelectionMode.AUTO)
+
+    /**
+     * MediaTek / ARM Mali GPU 优化与兼容性配置档
+     */
+    val maliOptimizationProfile = enumSetting("maliOptimizationProfile", MaliOptimizationProfile.AUTO)
+
     /**
      * 全局渲染器
      */

@@ -34,8 +34,18 @@ import com.movtery.zalithlauncher.game.account.isReloginRequired
 import com.movtery.zalithlauncher.game.account.microsoft.validateAccessToken
 import com.movtery.zalithlauncher.game.account.refreshMicrosoft
 import com.movtery.zalithlauncher.game.download.game.GameLibDownloader
+import com.movtery.zalithlauncher.game.plugin.Plugin
+import com.movtery.zalithlauncher.game.plugin.driver.DriverPluginManager
 import com.movtery.zalithlauncher.game.renderer.RendererInterface
 import com.movtery.zalithlauncher.game.renderer.Renderers
+import com.movtery.zalithlauncher.game.renderer.backend.BackendCompatibilityStatus
+import com.movtery.zalithlauncher.game.renderer.backend.BackendEvaluationInput
+import com.movtery.zalithlauncher.game.renderer.backend.BackendSelectionMode
+import com.movtery.zalithlauncher.game.renderer.backend.DetectedGraphicsMods
+import com.movtery.zalithlauncher.game.renderer.backend.DriverCandidate
+import com.movtery.zalithlauncher.game.renderer.backend.GraphicsBackendManager
+import com.movtery.zalithlauncher.game.renderer.backend.LaunchDiagnosticsTracker
+import com.movtery.zalithlauncher.game.renderer.backend.RendererCandidate
 import com.movtery.zalithlauncher.game.renderer.detectFpeEmulatorMods
 import com.movtery.zalithlauncher.game.renderer.isSfpewConfiguredFor
 import com.movtery.zalithlauncher.game.renderer.loadRenderer
@@ -43,6 +53,7 @@ import com.movtery.zalithlauncher.game.support.lwjgl3ify.patchLwjgl3ifyIfNeeded
 import com.movtery.zalithlauncher.game.version.download.BaseMinecraftDownloader
 import com.movtery.zalithlauncher.game.version.download.DownloadMode
 import com.movtery.zalithlauncher.game.version.download.MinecraftDownloader
+import com.movtery.zalithlauncher.game.version.installed.GraphicsApi
 import com.movtery.zalithlauncher.game.version.installed.Version
 import com.movtery.zalithlauncher.game.version.installed.VersionFolders
 import com.movtery.zalithlauncher.game.version.installed.VersionInfoParser
@@ -52,13 +63,19 @@ import com.movtery.zalithlauncher.game.version.installed.utils.isLowerVer
 import com.movtery.zalithlauncher.game.version.mod.AllModReader
 import com.movtery.zalithlauncher.game.version.mod.isEnabled
 import com.movtery.zalithlauncher.game.versioninfo.models.GameManifest
+import com.movtery.zalithlauncher.path.PathManager
 import com.movtery.zalithlauncher.ui.activities.runGame
 import com.movtery.zalithlauncher.ui.androidText
 import com.movtery.zalithlauncher.utils.GSON
+import com.movtery.zalithlauncher.utils.device.DeviceGpuProfile
+import com.movtery.zalithlauncher.utils.device.OpenGlesChecker
 import com.movtery.zalithlauncher.utils.device.VulkanCheckRequest
+import com.movtery.zalithlauncher.utils.device.VulkanChecker
+import com.movtery.zalithlauncher.utils.logging.Logger
 import com.movtery.zalithlauncher.utils.network.isNetworkAvailable
 import com.movtery.zalithlauncher.utils.string.getMessageOrToString
 import com.movtery.zalithlauncher.viewmodel.ErrorViewModel
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -335,7 +352,12 @@ class GameLaunchFlow(scope: CoroutineScope) {
         val mods = AllModReader(modsDir).readAllLocals()
         version.fpeEmulatorModDetected = detectFpeEmulatorMods(mods)
 
-        if (mods.any { it.id == "touchcontroller" && it.file.isEnabled() }) {
+        val enabledIds = mods.filter { it.file.isEnabled() }.mapTo(mutableSetOf()) { it.id.lowercase() }
+        version.detectedHasFabricApi = enabledIds.any { it == "fabric-api" || it == "fabric" }
+        version.detectedHasSodium = enabledIds.any { it == "sodium" || it == "embeddium" }
+        version.detectedHasIris = enabledIds.any { it == "iris" || it == "oculus" }
+
+        if ("touchcontroller" in enabledIds) {
             version.enableTouchProxy = true
         }
 
@@ -344,24 +366,148 @@ class GameLaunchFlow(scope: CoroutineScope) {
     }
 
     /**
-     * 渲染器兼容性检查
+     * 渲染器与图形后端兼容性检查（支持自动选择、故障回退与手动校验）
      */
     private suspend fun checkRendererSupport(
         version: Version,
         ensureVulkanSupported: suspend (String?, VulkanCheckRequest) -> Boolean,
         onRendererUnsupported: suspend (RendererInterface, Version) -> Boolean
     ) {
-        val renderer = Renderers.setCurrentRenderer(version.getRenderer())
         val minecraftVersion = version.getVersionInfo()?.minecraftVersion
         val mcVer = minecraftVersion ?: version.getVersionName()
+        val hasVulkanBackend = version.hasVulkanBackend()
+        val mode = version.getBackendSelectionMode()
 
-        // 设备完全支持 Vulkan 时，游戏走 Vulkan 后端渲染，跳过渲染器的版本支持检查
-        if (version.hasVulkanBackend()) {
-            val request = VulkanCheckRequest(
-                driverId = version.getDriver(),
-                useCustomDriver = !version.isZinkPreferSystemDriverEnabled()
+        // 探测设备 GPU / GLES / Vulkan 能力
+        val glesCaps = OpenGlesChecker.checkCapabilities()
+        val gpuProfile = DeviceGpuProfile.detect(glesCaps)
+        val systemVulkanCaps = if (hasVulkanBackend) {
+            VulkanChecker.checkCapabilities(
+                useCustomDriver = false,
+                driver = null,
+                cacheDir = null
             )
-            if (ensureVulkanSupported(minecraftVersion, request)) return
+        } else null
+
+        val selectedDriver = DriverPluginManager.getDriver(version.getDriver())
+        val driverCandidate = DriverCandidate(
+            id = selectedDriver.id,
+            name = selectedDriver.name,
+            lib = selectedDriver.lib,
+            gpu = selectedDriver.gpu,
+            isLauncherBuiltin = selectedDriver.isLauncher
+        )
+        val shouldProbeCustomDriver = hasVulkanBackend &&
+            (!version.isZinkPreferSystemDriverEnabled() || mode == BackendSelectionMode.AUTO) &&
+            driverCandidate.matchesGpu(gpuProfile)
+        val customVulkanCaps = if (shouldProbeCustomDriver) {
+            VulkanChecker.checkCapabilities(
+                useCustomDriver = true,
+                driver = selectedDriver,
+                cacheDir = File(PathManager.DIR_CACHE, "vulkan_temp")
+            )
+        } else null
+
+        val rendererCandidates = Renderers.getRenderers().map { r ->
+            val loaded = loadRenderer(r, version)
+            RendererCandidate(
+                uniqueId = r.getUniqueIdentifier(),
+                rendererId = r.getRendererId(),
+                name = r.getRendererName(),
+                library = r.getRendererLibrary(),
+                isPlugin = r is Plugin,
+                mesaBased = r.mesaBased,
+                needsZinkDriverOverride = r.needsZinkDriverOverride,
+                minMCVersion = loaded.getMinMCVersion(),
+                maxMCVersion = loaded.getMaxMCVersion()
+            )
+        }
+
+        val failedKeys = LaunchDiagnosticsTracker.getFailedBackendKeys(version.getVersionName())
+        val resolution = GraphicsBackendManager.resolve(
+            BackendEvaluationInput(
+                mcVersion = mcVer,
+                hasVulkanBackend = hasVulkanBackend,
+                mode = mode,
+                requestedGraphicsApi = version.getGraphicsApi(),
+                requestedRendererId = version.getRenderer(),
+                requestedDriverId = version.getDriver(),
+                requestedPreferSystemDriver = version.isZinkPreferSystemDriverEnabled(),
+                gpuProfile = gpuProfile,
+                glesCapabilities = glesCaps,
+                systemVulkanCaps = systemVulkanCaps,
+                customVulkanCaps = customVulkanCaps,
+                customDriver = driverCandidate,
+                renderers = rendererCandidates,
+                detectedMods = DetectedGraphicsMods(
+                    hasFabricApi = version.detectedHasFabricApi,
+                    hasSodium = version.detectedHasSodium,
+                    hasIris = version.detectedHasIris
+                ),
+                failedBackendKeys = failedKeys
+            )
+        )
+
+        Logger.info(
+            "GameLaunchFlow",
+            "Backend resolution (mode=$mode, mc=$mcVer, gpu=${gpuProfile.summary()}): " +
+                "selected=${resolution.selected?.displayName}, api=${resolution.selected?.graphicsApi}, " +
+                "fallback=${resolution.usedFallback}, reason=${resolution.fallbackReason ?: resolution.selected?.reason}"
+        )
+
+        // 无任何可用后端时，向用户抛出明确的诊断错误
+        resolution.fatalErrorMessage?.let { errorMsg ->
+            throw IllegalStateException(errorMsg)
+        }
+
+        val selected = resolution.selected
+        if (selected != null) {
+            version.effectiveRendererId = selected.rendererId ?: version.getRenderer()
+            version.effectiveDriverId = selected.driverId
+            version.effectiveGraphicsApi = selected.graphicsApi
+            version.effectivePreferSystemDriver = selected.preferSystemDriver
+            version.effectiveBackendKey = GraphicsBackendManager.backendKey(selected.kind, selected.rendererId)
+            version.effectiveBackendName = selected.displayName
+            version.effectiveBackendReason = selected.reason
+            version.effectiveUsedFallback = resolution.usedFallback
+            version.effectiveFallbackReason = resolution.fallbackReason
+        } else {
+            version.effectiveRendererId = null
+            version.effectiveDriverId = null
+            version.effectiveGraphicsApi = null
+            version.effectivePreferSystemDriver = null
+            version.effectiveBackendKey = null
+            version.effectiveBackendName = null
+            version.effectiveBackendReason = null
+            version.effectiveUsedFallback = false
+            version.effectiveFallbackReason = null
+        }
+
+        val effectiveRendererId = version.effectiveRendererId ?: version.getRenderer()
+        val renderer = Renderers.setCurrentRenderer(effectiveRendererId)
+
+        // 手动模式下若显式请求 Vulkan，仍保留原生 Vulkan 检测弹窗；若选定后端不兼容，弹出确认框
+        if (mode == BackendSelectionMode.MANUAL) {
+            if (hasVulkanBackend && version.getGraphicsApi() == GraphicsApi.VULKAN) {
+                val request = VulkanCheckRequest(
+                    driverId = version.getDriver(),
+                    useCustomDriver = !version.isZinkPreferSystemDriverEnabled()
+                )
+                ensureVulkanSupported(minecraftVersion, request)
+            }
+            if (selected != null && selected.status == BackendCompatibilityStatus.INCOMPATIBLE) {
+                if (!onRendererUnsupported(renderer, version)) {
+                    throw LaunchRendererDeclined()
+                }
+                return
+            }
+        }
+
+        // 已由后端管理器确认走有效兼容 Vulkan 后端时，跳过 OpenGL 渲染器的版本上限检查
+        if (hasVulkanBackend && version.effectiveGraphicsApi == GraphicsApi.VULKAN &&
+            selected?.status?.isUsable == true
+        ) {
+            return
         }
 
         val loaded = loadRenderer(renderer, version)

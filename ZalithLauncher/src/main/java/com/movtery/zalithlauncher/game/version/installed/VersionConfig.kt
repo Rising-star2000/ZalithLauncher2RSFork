@@ -23,6 +23,8 @@ import android.os.Parcelable
 import androidx.annotation.Keep
 import com.google.gson.annotations.SerializedName
 import com.movtery.zalithlauncher.R
+import com.movtery.zalithlauncher.game.renderer.backend.BackendSelectionMode
+import com.movtery.zalithlauncher.game.renderer.backend.MaliOptimizationProfile
 import com.movtery.zalithlauncher.game.support.touch_controller.VibrationHandler
 import com.movtery.zalithlauncher.setting.GameSettings
 import com.movtery.zalithlauncher.setting.RendererSettings
@@ -92,6 +94,10 @@ class VersionConfig(
         get() = getStringNotNull(field)
     @SerializedName("graphicsApi")
     var graphicsApi: GraphicsApi? = null
+    @SerializedName("backendSelectionMode")
+    var backendSelectionMode: BackendSelectionMode? = null
+    @SerializedName("maliOptimizationProfile")
+    var maliOptimizationProfile: MaliOptimizationProfile? = null
     @SerializedName("control")
     var control: String = ""
         get() = getStringNotNull(field)
@@ -135,6 +141,8 @@ class VersionConfig(
         ramAllocation: Int = -1,
         touchVibrateDuration: Int = 100,
         touchVibrateKind: VibrationHandler.VibrateKind? = null,
+        backendSelectionMode: BackendSelectionMode? = null,
+        maliOptimizationProfile: MaliOptimizationProfile? = null,
     ) : this(filePath) {
         this.isolationType = isolationType
         this.skipGameIntegrityCheck = skipGameIntegrityCheck
@@ -147,6 +155,8 @@ class VersionConfig(
         this.zinkPreferSystemDriver = zinkPreferSystemDriver
         this.driver = driver
         this.graphicsApi = graphicsApi
+        this.backendSelectionMode = backendSelectionMode
+        this.maliOptimizationProfile = maliOptimizationProfile
         this.control = control
         this.customPath = customPath
         this.customInfo = customInfo
@@ -178,6 +188,8 @@ class VersionConfig(
         ramAllocation,
         touchVibrateDuration,
         touchVibrateKind,
+        backendSelectionMode,
+        maliOptimizationProfile,
     )
 
     /**
@@ -195,6 +207,8 @@ class VersionConfig(
                 getSettingStateNotNull(zinkPreferSystemDriver) != getSettingStateNotNull(other.zinkPreferSystemDriver) ||
                 getStringNotNull(driver) != getStringNotNull(other.driver) ||
                 graphicsApi != other.graphicsApi ||
+                backendSelectionMode != other.backendSelectionMode ||
+                maliOptimizationProfile != other.maliOptimizationProfile ||
                 getStringNotNull(control) != getStringNotNull(other.control) ||
                 getStringNotNull(customPath) != getStringNotNull(other.customPath) ||
                 getStringNotNull(customInfo) != getStringNotNull(other.customInfo) ||
@@ -272,6 +286,8 @@ class VersionConfig(
             writeInt(ramAllocation)
             writeInt(touchVibrateDuration)
             writeInt(touchVibrateKind?.ordinal ?: -1)
+            writeInt(backendSelectionMode?.ordinal ?: -1)
+            writeInt(maliOptimizationProfile?.ordinal ?: -1)
         }
     }
 
@@ -297,6 +313,8 @@ class VersionConfig(
             val ramAllocation = parcel.readInt()
             val touchVibrateDuration = parcel.readInt()
             val touchVibrateKind = VibrationHandler.VibrateKind.entries.getOrNull(parcel.readInt())
+            val backendSelectionMode = BackendSelectionMode.entries.getOrNull(parcel.readInt())
+            val maliOptimizationProfile = MaliOptimizationProfile.entries.getOrNull(parcel.readInt())
 
             return VersionConfig(
                 versionPath,
@@ -319,6 +337,8 @@ class VersionConfig(
                 ramAllocation,
                 touchVibrateDuration,
                 touchVibrateKind,
+                backendSelectionMode,
+                maliOptimizationProfile,
             )
         }
 

@@ -253,39 +253,57 @@ Java_com_movtery_zalithlauncher_utils_device_VulkanChecker_nativeCheckVulkan(
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
     uint32_t deviceApiVersion = VK_API_VERSION_1_0;
     const char *versionVia = "vkGetPhysicalDeviceProperties";
+    char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {0};
+    char driverName[VK_MAX_DRIVER_NAME_SIZE] = {0};
+    char driverInfo[VK_MAX_DRIVER_INFO_SIZE] = {0};
+    uint32_t vendorID = 0;
+    uint32_t deviceID = 0;
+    uint32_t driverVersion = 0;
+
     for (uint32_t i = 0; i < deviceCount; i++) {
         uint32_t apiVersion = VK_API_VERSION_1_0;
         const char *via = "vkGetPhysicalDeviceProperties";
+        VkPhysicalDeviceProperties devProps;
+        memset(&devProps, 0, sizeof(devProps));
+
         if (pvkGetPhysicalDeviceProperties2) {
             VkPhysicalDeviceProperties2 props2 = {
                     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                     .pNext = NULL
             };
             pvkGetPhysicalDeviceProperties2(devices[i], &props2);
-            apiVersion = props2.properties.apiVersion;
+            devProps = props2.properties;
+            apiVersion = devProps.apiVersion;
             via = "vkGetPhysicalDeviceProperties2";
         } else {
-            VkPhysicalDeviceProperties props;
-            pvkGetPhysicalDeviceProperties(devices[i], &props);
-            apiVersion = props.apiVersion;
+            pvkGetPhysicalDeviceProperties(devices[i], &devProps);
+            apiVersion = devProps.apiVersion;
         }
 
-        LOG_I("Physical device %u reports Vulkan %u.%u.%u (via %s)",
+        LOG_I("Physical device %u (%s) reports Vulkan %u.%u.%u (vendor=0x%04x, device=0x%04x, driver=0x%08x, via %s)",
               (unsigned int) i,
+              devProps.deviceName,
               (unsigned int) VK_API_VERSION_MAJOR(apiVersion),
               (unsigned int) VK_API_VERSION_MINOR(apiVersion),
               (unsigned int) VK_API_VERSION_PATCH(apiVersion),
+              (unsigned int) devProps.vendorID,
+              (unsigned int) devProps.deviceID,
+              (unsigned int) devProps.driverVersion,
               via);
 
         if (physicalDevice == VK_NULL_HANDLE || apiVersion > deviceApiVersion) {
             physicalDevice = devices[i];
             deviceApiVersion = apiVersion;
             versionVia = via;
+            strncpy(deviceName, devProps.deviceName, sizeof(deviceName) - 1);
+            vendorID = devProps.vendorID;
+            deviceID = devProps.deviceID;
+            driverVersion = devProps.driverVersion;
         }
     }
     free(devices);
-    LOG_I("Found %u physical device(s), inspecting the one with the highest api version (via %s).",
-          (unsigned int) deviceCount, versionVia);
+    LOG_I("Found %u physical device(s), inspecting '%s' with the highest api version (via %s).",
+          (unsigned int) deviceCount, deviceName, versionVia);
 
     // 部分驱动仅在实例版本中携带真实补丁号，设备 apiVersion 的 patch 恒为 0
     if (VK_API_VERSION_MAJOR(deviceApiVersion) == VK_API_VERSION_MAJOR(instanceApiVersion) &&
@@ -324,18 +342,39 @@ Java_com_movtery_zalithlauncher_utils_device_VulkanChecker_nativeCheckVulkan(
         return NULL;
     }
 
+    int hasDriverPropertiesExt = 0;
     jclass listClass        = (*env)->FindClass(env, "java/util/ArrayList");
     jmethodID listInit      = (*env)->GetMethodID(env, listClass, "<init>", "()V");
     jmethodID listAdd       = (*env)->GetMethodID(env, listClass, "add", "(Ljava/lang/Object;)Z");
     jobject extensionsList  = (*env)->NewObject(env, listClass, listInit);
 
     for (uint32_t i = 0; i < extCount; i++) {
+        if (strcmp(exts[i].extensionName, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME) == 0) {
+            hasDriverPropertiesExt = 1;
+        }
         jstring extName = (*env)->NewStringUTF(env, exts[i].extensionName);
         (*env)->CallBooleanMethod(env, extensionsList, listAdd, extName);
         (*env)->DeleteLocalRef(env, extName);
     }
     free(exts);
     LOG_I("Enumerated %u device extensions.", extCount);
+
+    // 查询驱动名称和信息（Vulkan 1.2 核心或 VK_KHR_driver_properties）
+    if (pvkGetPhysicalDeviceProperties2 &&
+        (deviceApiVersion >= VK_API_VERSION_1_2 || hasDriverPropertiesExt)) {
+        VkPhysicalDeviceDriverProperties driverProps = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+                .pNext = NULL
+        };
+        VkPhysicalDeviceProperties2 props2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = &driverProps
+        };
+        pvkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+        strncpy(driverName, driverProps.driverName, sizeof(driverName) - 1);
+        strncpy(driverInfo, driverProps.driverInfo, sizeof(driverInfo) - 1);
+        LOG_I("Vulkan driver: %s (%s)", driverName, driverInfo);
+    }
 
     // 查询设备特性
     jclass mapClass     = (*env)->FindClass(env, "java/util/HashMap");
@@ -346,16 +385,18 @@ Java_com_movtery_zalithlauncher_utils_device_VulkanChecker_nativeCheckVulkan(
     jclass boolClass    = (*env)->FindClass(env, "java/lang/Boolean");
     jmethodID boolValueOf = (*env)->GetStaticMethodID(env, boolClass, "valueOf", "(Z)Ljava/lang/Boolean;");
 
-    VkBool32 multiDrawIndirect                = VK_FALSE;
-    VkBool32 fillModeNonSolid                 = VK_FALSE;
-    VkBool32 drawIndirectFirstInstance        = VK_FALSE;
-    VkBool32 samplerAnisotropy                = VK_FALSE;
-    VkBool32 shaderDrawParameters             = VK_FALSE;
-    VkBool32 timelineSemaphore                = VK_FALSE;
-    VkBool32 hostQueryReset                   = VK_FALSE;
-    VkBool32 synchronization2                 = VK_FALSE;
-    VkBool32 dynamicRendering                 = VK_FALSE;
+    VkBool32 multiDrawIndirect                  = VK_FALSE;
+    VkBool32 fillModeNonSolid                   = VK_FALSE;
+    VkBool32 drawIndirectFirstInstance          = VK_FALSE;
+    VkBool32 samplerAnisotropy                  = VK_FALSE;
+    VkBool32 shaderDrawParameters               = VK_FALSE;
+    VkBool32 timelineSemaphore                  = VK_FALSE;
+    VkBool32 hostQueryReset                     = VK_FALSE;
+    VkBool32 synchronization2                   = VK_FALSE;
+    VkBool32 dynamicRendering                   = VK_FALSE;
     VkBool32 vertexAttributeInstanceRateDivisor = VK_FALSE;
+    VkBool32 core13Synchronization2             = VK_FALSE;
+    VkBool32 core13DynamicRendering             = VK_FALSE;
 
     if (pvkGetPhysicalDeviceFeatures2) {
         VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT featDiv = {
@@ -388,26 +429,63 @@ Java_com_movtery_zalithlauncher_utils_device_VulkanChecker_nativeCheckVulkan(
 
         pvkGetPhysicalDeviceFeatures2(physicalDevice, &feat2);
 
-        multiDrawIndirect     = feat2.features.multiDrawIndirect;
-        fillModeNonSolid      = feat2.features.fillModeNonSolid;
-        drawIndirectFirstInstance = feat2.features.drawIndirectFirstInstance;
-        samplerAnisotropy     = feat2.features.samplerAnisotropy;
-        shaderDrawParameters  = featShaderDraw.shaderDrawParameters;
-        timelineSemaphore     = featTimeline.timelineSemaphore;
-        hostQueryReset        = featHostQuery.hostQueryReset;
-        synchronization2      = featSync2.synchronization2;
-        dynamicRendering      = featDyn.dynamicRendering;
+        multiDrawIndirect                  = feat2.features.multiDrawIndirect;
+        fillModeNonSolid                   = feat2.features.fillModeNonSolid;
+        drawIndirectFirstInstance          = feat2.features.drawIndirectFirstInstance;
+        samplerAnisotropy                  = feat2.features.samplerAnisotropy;
+        shaderDrawParameters               = featShaderDraw.shaderDrawParameters;
+        timelineSemaphore                  = featTimeline.timelineSemaphore;
+        hostQueryReset                     = featHostQuery.hostQueryReset;
+        synchronization2                   = featSync2.synchronization2;
+        dynamicRendering                   = featDyn.dynamicRendering;
         vertexAttributeInstanceRateDivisor = featDiv.vertexAttributeInstanceRateDivisor;
 
-        LOG_I("Queried features via vkGetPhysicalDeviceFeatures2");
+        // 单独查询 Vulkan 1.1 / 1.2 / 1.3 核心特性结构体，避免与别名结构体混链冲突；
+        // 仅报告驱动真实返回的 VK_TRUE，绝不伪造不支持的特性。
+        if (deviceApiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceVulkan11Features feat11 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+                    .pNext = NULL
+            };
+            VkPhysicalDeviceVulkan12Features feat12 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                    .pNext = NULL
+            };
+            VkPhysicalDeviceVulkan13Features feat13 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                    .pNext = NULL
+            };
+            feat11.pNext = &feat12;
+            if (deviceApiVersion >= VK_API_VERSION_1_3) {
+                feat12.pNext = &feat13;
+            }
+            VkPhysicalDeviceFeatures2 coreFeat2 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    .pNext = &feat11
+            };
+            pvkGetPhysicalDeviceFeatures2(physicalDevice, &coreFeat2);
+
+            shaderDrawParameters = shaderDrawParameters || feat11.shaderDrawParameters;
+            timelineSemaphore    = timelineSemaphore || feat12.timelineSemaphore;
+            hostQueryReset       = hostQueryReset || feat12.hostQueryReset;
+            if (deviceApiVersion >= VK_API_VERSION_1_3) {
+                core13Synchronization2 = feat13.synchronization2;
+                core13DynamicRendering = feat13.dynamicRendering;
+                synchronization2 = synchronization2 || feat13.synchronization2;
+                dynamicRendering = dynamicRendering || feat13.dynamicRendering;
+            }
+        }
+
+        LOG_I("Queried features via vkGetPhysicalDeviceFeatures2 (core13 dynRender=%d sync2=%d)",
+              core13DynamicRendering ? 1 : 0, core13Synchronization2 ? 1 : 0);
     } else if (pvkGetPhysicalDeviceFeatures) {
         // Vulkan 1.0 降级路径：仅基础特性
         VkPhysicalDeviceFeatures feat;
         pvkGetPhysicalDeviceFeatures(physicalDevice, &feat);
-        multiDrawIndirect  = feat.multiDrawIndirect;
-        fillModeNonSolid   = feat.fillModeNonSolid;
+        multiDrawIndirect         = feat.multiDrawIndirect;
+        fillModeNonSolid          = feat.fillModeNonSolid;
         drawIndirectFirstInstance = feat.drawIndirectFirstInstance;
-        samplerAnisotropy  = feat.samplerAnisotropy;
+        samplerAnisotropy         = feat.samplerAnisotropy;
         LOG_W("vkGetPhysicalDeviceFeatures2 unavailable; only basic features queried.");
     } else {
         LOG_E("Neither vkGetPhysicalDeviceFeatures2 nor vkGetPhysicalDeviceFeatures available.");
@@ -421,32 +499,52 @@ Java_com_movtery_zalithlauncher_utils_device_VulkanChecker_nativeCheckVulkan(
         (*env)->DeleteLocalRef(env, _v); \
     } while (0)
 
-    PUT_FEAT("multiDrawIndirect",                multiDrawIndirect);
-    PUT_FEAT("fillModeNonSolid",                 fillModeNonSolid);
-    PUT_FEAT("drawIndirectFirstInstance",        drawIndirectFirstInstance);
-    PUT_FEAT("samplerAnisotropy",                samplerAnisotropy);
-    PUT_FEAT("shaderDrawParameters",             shaderDrawParameters);
-    PUT_FEAT("timelineSemaphore",                timelineSemaphore);
-    PUT_FEAT("hostQueryReset",                   hostQueryReset);
-    PUT_FEAT("synchronization2",                 synchronization2);
-    PUT_FEAT("dynamicRendering",                 dynamicRendering);
+    PUT_FEAT("multiDrawIndirect",                  multiDrawIndirect);
+    PUT_FEAT("fillModeNonSolid",                   fillModeNonSolid);
+    PUT_FEAT("drawIndirectFirstInstance",          drawIndirectFirstInstance);
+    PUT_FEAT("samplerAnisotropy",                  samplerAnisotropy);
+    PUT_FEAT("shaderDrawParameters",               shaderDrawParameters);
+    PUT_FEAT("timelineSemaphore",                  timelineSemaphore);
+    PUT_FEAT("hostQueryReset",                     hostQueryReset);
+    PUT_FEAT("synchronization2",                   synchronization2);
+    PUT_FEAT("dynamicRendering",                   dynamicRendering);
     PUT_FEAT("vertexAttributeInstanceRateDivisor", vertexAttributeInstanceRateDivisor);
+    PUT_FEAT("core13_dynamicRendering",            core13DynamicRendering);
+    PUT_FEAT("core13_synchronization2",            core13Synchronization2);
 #undef PUT_FEAT
 
     jclass capClass = (*env)->FindClass(env, "com/movtery/zalithlauncher/utils/device/VulkanCapabilities");
-    jmethodID capInit = (*env)->GetMethodID(env, capClass, "<init>", "(IIILjava/util/List;Ljava/util/Map;Z)V");
+    jmethodID capInit = (*env)->GetMethodID(
+            env,
+            capClass,
+            "<init>",
+            "(IIILjava/util/List;Ljava/util/Map;ZLjava/lang/String;IIILjava/lang/String;Ljava/lang/String;)V"
+    );
 
     jint major = (jint) VK_API_VERSION_MAJOR(deviceApiVersion);
     jint minor = (jint) VK_API_VERSION_MINOR(deviceApiVersion);
     jint patch = (jint) VK_API_VERSION_PATCH(deviceApiVersion);
 
-    LOG_I("Final device Vulkan version: %d.%d.%d", major, minor, patch);
+    jstring jDeviceName = (*env)->NewStringUTF(env, deviceName);
+    jstring jDriverName = (*env)->NewStringUTF(env, driverName);
+    jstring jDriverInfo = (*env)->NewStringUTF(env, driverInfo);
+
+    LOG_I("Final device Vulkan version: %d.%d.%d (%s)", major, minor, patch, deviceName);
 
     jobject result = (*env)->NewObject(env, capClass, capInit,
                                        major, minor, patch,
                                        extensionsList, featuresMap,
-                                       (jboolean) customDriver);
+                                       (jboolean) customDriver,
+                                       jDeviceName,
+                                       (jint) vendorID,
+                                       (jint) deviceID,
+                                       (jint) driverVersion,
+                                       jDriverName,
+                                       jDriverInfo);
 
+    (*env)->DeleteLocalRef(env, jDeviceName);
+    (*env)->DeleteLocalRef(env, jDriverName);
+    (*env)->DeleteLocalRef(env, jDriverInfo);
     (*env)->DeleteLocalRef(env, listClass);
     (*env)->DeleteLocalRef(env, mapClass);
     (*env)->DeleteLocalRef(env, boolClass);

@@ -16,8 +16,13 @@
 
 // 仅声明 hook 所需的 SDL3 类型和函数
 typedef uint32_t SDL_InitFlags;
+typedef uint64_t SDL_WindowFlags;
 typedef struct SDL_Window SDL_Window;
 typedef struct SDL_Rect { int x, y, w, h; } SDL_Rect;
+
+#define SDL_WINDOW_OPENGL 0x0000000000000002ULL
+#define SDL_WINDOW_HIDDEN 0x0000000000000008ULL
+#define SDL_WINDOW_VULKAN 0x0000000010000000ULL
 
 bool SDL_InitSubSystem(SDL_InitFlags flags);
 bool SDL_SetHint(const char *name, const char *value);
@@ -28,10 +33,14 @@ SDL_Window *SDL_GetWindowFromEvent(const void *event);
 SDL_Window *SDL_GetWindowFromID(uint32_t id);
 bool SDL_GL_SetAttribute(int attr, int value);
 bool SDL_GL_GetAttribute(int attr, int *value);
+bool SDL_GetBooleanProperty(uint32_t props, const char *name, bool default_value);
+int64_t SDL_GetNumberProperty(uint32_t props, const char *name, int64_t default_value);
+bool SDL_SetWindowSize(SDL_Window *window, int w, int h);
+bool SDL_ShowWindow(SDL_Window *window);
 void *SDL_LoadObject(const char *path);
 void SDL_UnloadObject(void *handle);
 void *SDL_LoadFunction(void *handle, const char *name);
-SDL_Window *SDL_CreateWindow(const char *title, int w, int h, uint32_t flags);
+SDL_Window *SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags flags);
 SDL_Window *SDL_CreateWindowWithProperties(uint32_t props);
 void SDL_DestroyWindow(SDL_Window *window);
 void *SDL_EGL_GetProcAddress(const char *proc);
@@ -42,6 +51,9 @@ void calculateFPS(void);
 // 同步 SDL 主窗口指针，供文本输入通道判断渲染路径
 void sdlBridgeSetPrimaryWindow(struct SDL_Window *window);
 
+// 由 egl_bridge.c 提供，确保纯 SDL3 启动时与 LWJGL 共用同一个 Vulkan loader 句柄
+extern void *maybe_load_vulkan(void);
+
 DECL_DLSYM(SDL_InitSubSystem)
 DECL_DLSYM(SDL_SetHint);
 DECL_DLSYM(SDL_SetTextInputArea);
@@ -51,6 +63,10 @@ DECL_DLSYM(SDL_GetWindowFromEvent)
 DECL_DLSYM(SDL_GetWindowFromID)
 DECL_DLSYM(SDL_GL_SetAttribute)
 DECL_DLSYM(SDL_GL_GetAttribute)
+DECL_DLSYM(SDL_GetBooleanProperty)
+DECL_DLSYM(SDL_GetNumberProperty)
+DECL_DLSYM(SDL_SetWindowSize)
+DECL_DLSYM(SDL_ShowWindow)
 DECL_DLSYM(SDL_LoadObject)
 DECL_DLSYM(SDL_UnloadObject)
 DECL_DLSYM(SDL_LoadFunction)
@@ -67,6 +83,7 @@ typedef EGLBoolean (*eglChooseConfig_t)(EGLDisplay dpy, const EGLint *attrib_lis
                                         EGLint config_size, EGLint *num_config);
 typedef void *(*eglCreateContext_t)(EGLDisplay dpy, EGLConfig config, void *share, const EGLint *attrib_list);
 typedef EGLBoolean (*eglSwapBuffers_t)(EGLDisplay dpy, void *surface);
+typedef EGLint (*eglGetError_t)(void);
 
 // EGL/egl.h 与 EGL/eglext.h 中 hook 所需的常量
 #define EGL_NONE              0x3038
@@ -209,6 +226,9 @@ static bool shouldReusePrimaryWindow(void) {
 static eglChooseConfig_t sOrigEglChooseConfig = NULL;
 static eglCreateContext_t sOrigEglCreateContext = NULL;
 static eglSwapBuffers_t sOrigEglSwapBuffers = NULL;
+static eglGetError_t sOrigEglGetError = NULL;
+static bool sLoggedFirstSwap = false;
+static unsigned int sSwapFailureLogs = 0;
 
 static void *proxyEglCreateContext(EGLDisplay dpy, EGLConfig config, void *share, const EGLint *attrib_list) {
     if (sOrigEglCreateContext == NULL) {
@@ -260,14 +280,28 @@ static EGLBoolean proxyEglSwapBuffers(EGLDisplay dpy, void *surface) {
         LOG_TO_E("SDL_Hook: eglSwapBuffers was not resolved");
         return 0;
     }
-    calculateFPS();
-    return sOrigEglSwapBuffers(dpy, surface);
+    EGLBoolean ok = sOrigEglSwapBuffers(dpy, surface);
+    if (ok) {
+        if (!sLoggedFirstSwap) {
+            sLoggedFirstSwap = true;
+            LOG_TO_I("SDL_Hook: first eglSwapBuffers succeeded (dpy=%p surface=%p)", dpy, surface);
+        }
+        calculateFPS();
+    } else if (sSwapFailureLogs < 10) {
+        sSwapFailureLogs++;
+        EGLint err = sOrigEglGetError != NULL ? sOrigEglGetError() : -1;
+        LOG_TO_E("SDL_Hook: eglSwapBuffers failed (err=0x%04x, dpy=%p surface=%p)", err, dpy, surface);
+    }
+    return ok;
 }
 
 // bytehook 与 dlsym 两条解析路径共用 EGL 代理
 static void *injectEglProxy(const char *name, void *resolved) {
     if (name == NULL) return resolved;
-    if (strcmp(name, "eglChooseConfig") == 0) {
+    if (strcmp(name, "eglGetError") == 0) {
+        if (resolved != NULL && sOrigEglGetError == NULL) sOrigEglGetError = (eglGetError_t) resolved;
+        return resolved;
+    } else if (strcmp(name, "eglChooseConfig") == 0) {
         if (resolved != NULL && sOrigEglChooseConfig == NULL) sOrigEglChooseConfig = (eglChooseConfig_t) resolved;
         if (sOrigEglChooseConfig != NULL && resolved != (void *) proxyEglChooseConfig) resolved = (void *) proxyEglChooseConfig;
     } else if (strcmp(name, "eglCreateContext") == 0) {
@@ -292,31 +326,30 @@ static void *custom_SDL_EGLGetProcAddress_Func(const char *proc) {
     void *r = BYTEHOOK_CALL_PREV(custom_SDL_EGLGetProcAddress_Func, SDL_EGL_GetProcAddress_t, proc);
     BYTEHOOK_POP_STACK();
     if (proc == NULL || r == NULL) return r;
-    if (strcmp(proc, "eglChooseConfig") == 0) {
-        if (sOrigEglChooseConfig == NULL) sOrigEglChooseConfig = (eglChooseConfig_t) r;
-        if (r != (void *) proxyEglChooseConfig) r = (void *) proxyEglChooseConfig;
-    } else if (strcmp(proc, "eglCreateContext") == 0) {
-        if (sOrigEglCreateContext == NULL) sOrigEglCreateContext = (eglCreateContext_t) r;
-        if (r != (void *) proxyEglCreateContext) r = (void *) proxyEglCreateContext;
-    } else if (strcmp(proc, "eglSwapBuffers") == 0) {
-        if (sOrigEglSwapBuffers == NULL) sOrigEglSwapBuffers = (eglSwapBuffers_t) r;
-        if (r != (void *) proxyEglSwapBuffers) r = (void *) proxyEglSwapBuffers;
-    }
-    return r;
+    return injectEglProxy(proc, r);
 }
 
 // --- Vulkan 加载器一致性 ---
 // RenderPearl 要求 SDL 与 LWJGL 共用 Vulkan loader。
 // 私有命名空间中的 loader 无法由 SDL 按路径取得，因此改用 VULKAN_PTR 句柄；
-// 句柄生命周期由启动器管理，SDL 卸载时跳过。
-static void *custom_SDL_LoadObject_Func(const char *path) {
-    if (path != NULL && strstr(path, "libvulkan") != NULL) {
-        const char *vkptr = getenv("VULKAN_PTR");
-        if (vkptr != NULL && vkptr[0] != '\0') {
-            void *handle = (void *) (uintptr_t) strtoull(vkptr, NULL, 16);
-            if (handle != NULL) return handle;
-        }
+// 纯 SDL3 启动时若 VULKAN_PTR 尚未初始化，先通过 maybe_load_vulkan() 完成加载。
+static void *resolveSharedVulkanHandle(const char *path) {
+    if (path == NULL || strstr(path, "libvulkan") == NULL) return NULL;
+    const char *vkptr = getenv("VULKAN_PTR");
+    if (vkptr != NULL && vkptr[0] != '\0') {
+        void *handle = (void *) (uintptr_t) strtoull(vkptr, NULL, 16);
+        if (handle != NULL) return handle;
     }
+    void *loaded = maybe_load_vulkan();
+    if (loaded != NULL) {
+        LOG_TO_I("SDL_Hook: initialized shared Vulkan loader handle %p via maybe_load_vulkan", loaded);
+    }
+    return loaded;
+}
+
+static void *custom_SDL_LoadObject_Func(const char *path) {
+    void *sharedVk = resolveSharedVulkanHandle(path);
+    if (sharedVk != NULL) return sharedVk;
     void *r = BYTEHOOK_CALL_PREV(custom_SDL_LoadObject_Func, SDL_LoadObject_t, path);
     BYTEHOOK_POP_STACK();
     return r;
@@ -336,6 +369,51 @@ static void custom_SDL_UnloadObject_Func(void *handle) {
 static SDL_Window *sPrimaryWindow = NULL;
 // 每次复用增加一个逻辑引用
 static unsigned int sPrimaryWindowRefs = 0;
+// 记录主窗口最初请求的图形 API（Vulkan vs OpenGL），防止误混用
+static bool sPrimaryWindowIsVulkan = false;
+
+static bool isPropsVulkan(uint32_t props) {
+    void *sdlLib = dlopen("libSDL3.so", RTLD_NOLOAD);
+    if (sdlLib == NULL) return false;
+    SET_DLSYM_PTR(sdlLib, SDL_GetBooleanProperty);
+    SET_DLSYM_PTR(sdlLib, SDL_GetNumberProperty);
+    if (SDL_GetBooleanProperty_p != NULL &&
+        SDL_GetBooleanProperty_p(props, "SDL.window.create.vulkan", false)) {
+        return true;
+    }
+    if (SDL_GetNumberProperty_p != NULL) {
+        int64_t flags = SDL_GetNumberProperty_p(props, "SDL.window.create.flags", 0);
+        if (((uint64_t) flags & SDL_WINDOW_VULKAN) != 0) return true;
+    }
+    return false;
+}
+
+static bool isPropsHidden(uint32_t props) {
+    void *sdlLib = dlopen("libSDL3.so", RTLD_NOLOAD);
+    if (sdlLib == NULL) return false;
+    SET_DLSYM_PTR(sdlLib, SDL_GetBooleanProperty);
+    SET_DLSYM_PTR(sdlLib, SDL_GetNumberProperty);
+    if (SDL_GetBooleanProperty_p != NULL &&
+        SDL_GetBooleanProperty_p(props, "SDL.window.create.hidden", false)) {
+        return true;
+    }
+    if (SDL_GetNumberProperty_p != NULL) {
+        int64_t flags = SDL_GetNumberProperty_p(props, "SDL.window.create.flags", 0);
+        if (((uint64_t) flags & SDL_WINDOW_HIDDEN) != 0) return true;
+    }
+    return false;
+}
+
+static void getPropsSize(uint32_t props, int *outW, int *outH) {
+    *outW = 0;
+    *outH = 0;
+    void *sdlLib = dlopen("libSDL3.so", RTLD_NOLOAD);
+    if (sdlLib == NULL) return;
+    SET_DLSYM_PTR(sdlLib, SDL_GetNumberProperty);
+    if (SDL_GetNumberProperty_p == NULL) return;
+    *outW = (int) SDL_GetNumberProperty_p(props, "SDL.window.create.width", 0);
+    *outH = (int) SDL_GetNumberProperty_p(props, "SDL.window.create.height", 0);
+}
 
 // 释放一个逻辑引用；返回 true 表示可以销毁真实窗口
 static bool releasePrimaryWindow(SDL_Window *window) {
@@ -348,6 +426,7 @@ static bool releasePrimaryWindow(SDL_Window *window) {
                 return false;
             }
             sPrimaryWindow = NULL;
+            sPrimaryWindowIsVulkan = false;
             sdlBridgeSetPrimaryWindow(NULL);
         }
         if (window == sdlLastEventWindow) sdlLastEventWindow = NULL;
@@ -385,7 +464,7 @@ static bool sdlInitSubSystemPrepare(SDL_InitFlags flags) {
     SET_DLSYM_PTR(dlopen("libSDL3.so", RTLD_NOLOAD), SDL_SetHint);
     if (SDL_SetHint_p) SDL_SetHint_p("SDL_RETURN_KEY_HIDES_IME", "true");
     // FIXME: MobileGlues 的 EGL 参数处理与 sRGB framebuffer 不兼容
-    if (isMobileGluesEgl()) {
+    if (SDL_SetHint_p && isMobileGluesEgl()) {
         SDL_SetHint_p("SDL_OPENGL_FORCE_SRGB_FRAMEBUFFER", "0");
     }
     // MC 会禁用平台软键盘；SDL 初始化时重新启用，供移动端 IME 使用
@@ -407,11 +486,17 @@ static bool custom_SDL_InitSubSystem_Func(SDL_InitFlags flags) {
 }
 
 // 移动渲染器使用 ES
-// 窗口创建前统一 profile、版本和 context flags
-static void forceEglProfileEs(void) {
+// 窗口创建前统一 profile、版本和 context flags；Vulkan 窗口绝不修改 GL 属性
+static void forceEglProfileEs(bool isVulkanWindow) {
+    if (isVulkanWindow) {
+        sForcedEsProfile = false;
+        LOG_TO_I("SDL_Hook: Vulkan window requested, skipping GLES attribute override");
+        return;
+    }
     if (!sdlGlesCompatEnabled()) return;
-    SET_DLSYM_PTR(dlopen("libSDL3.so", RTLD_NOLOAD), SDL_GL_SetAttribute);
-    SET_DLSYM_PTR(dlopen("libSDL3.so", RTLD_NOLOAD), SDL_GL_GetAttribute);
+    void *sdlLib = dlopen("libSDL3.so", RTLD_NOLOAD);
+    SET_DLSYM_PTR(sdlLib, SDL_GL_SetAttribute);
+    SET_DLSYM_PTR(sdlLib, SDL_GL_GetAttribute);
     if (SDL_GL_SetAttribute_p == NULL) return;
 
     int majorVersion = sdlGlesMajorVersion();
@@ -420,6 +505,18 @@ static void forceEglProfileEs(void) {
 
     if (majorVersion == 2) {
         SDL_GL_SetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    } else if (majorVersion == 3) {
+        // 防止桌面 OpenGL 3.3 / 4.6 请求的次版本号泄漏为非法的 OpenGL ES 3.3 / 3.6
+        int minorVersion = 0;
+        if (SDL_GL_GetAttribute_p != NULL &&
+            SDL_GL_GetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, &minorVersion)) {
+            if (minorVersion < 0 || minorVersion > 2) {
+                LOG_TO_I("SDL_Hook: clamped ES 3.%d request to ES 3.2", minorVersion);
+                SDL_GL_SetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+            }
+        } else {
+            SDL_GL_SetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+        }
     }
 
     // GLES 不使用桌面 core profile 的 forward-compatible 标志，其余请求保持不变
@@ -437,24 +534,53 @@ static void forceEglProfileEs(void) {
 
 // RenderPearl 的隐藏工具窗口持有 GL 上下文，不能直接销毁；
 // 后续创建请求复用首个真实窗口，并用逻辑引用计数延迟销毁。
-// Surface 决定窗口尺寸，SDL_ORIENTATIONS 控制方向。
-static SDL_Window *reusePrimaryWindow(void) {
+// 复用时同步尺寸与可见状态，避免窗口停留于隐藏或 1x1 导致黑屏。
+static SDL_Window *reusePrimaryWindow(int w, int h, bool hidden, bool isVulkan) {
+    if (isVulkan != sPrimaryWindowIsVulkan) {
+        LOG_TO_W("SDL_Hook: reusing primary window %p with mismatched API (existing=%s, requested=%s)",
+                 sPrimaryWindow,
+                 sPrimaryWindowIsVulkan ? "Vulkan" : "GL",
+                 isVulkan ? "Vulkan" : "GL");
+    }
     ++sPrimaryWindowRefs;
-    LOG_TO_I("SDL_Hook: reusing primary window %p, refs=%u", sPrimaryWindow, sPrimaryWindowRefs);
+    void *sdlLib = dlopen("libSDL3.so", RTLD_NOLOAD);
+    if (sdlLib != NULL) {
+        if (w > 0 && h > 0) {
+            SET_DLSYM_PTR(sdlLib, SDL_SetWindowSize);
+            if (SDL_SetWindowSize_p != NULL) {
+                SDL_SetWindowSize_p(sPrimaryWindow, w, h);
+            }
+        }
+        if (!hidden) {
+            SET_DLSYM_PTR(sdlLib, SDL_ShowWindow);
+            if (SDL_ShowWindow_p != NULL) {
+                SDL_ShowWindow_p(sPrimaryWindow);
+            }
+        }
+    }
+    LOG_TO_I("SDL_Hook: reusing primary window %p, refs=%u, size=%dx%d, hidden=%d, vulkan=%d",
+             sPrimaryWindow, sPrimaryWindowRefs, w, h, hidden ? 1 : 0, isVulkan ? 1 : 0);
     return sPrimaryWindow;
 }
 
-static SDL_Window *custom_SDL_CreateWindow_Func(const char *title, int w, int h, uint32_t flags) {
-    forceEglProfileEs();
+static SDL_Window *custom_SDL_CreateWindow_Func(const char *title, int w, int h, SDL_WindowFlags flags) {
+    bool isVulkan = (flags & SDL_WINDOW_VULKAN) != 0;
+    bool isHidden = (flags & SDL_WINDOW_HIDDEN) != 0;
+    forceEglProfileEs(isVulkan);
     const bool reuse = shouldReusePrimaryWindow();
-    LOG_TO_I("SDL_Hook: primary window reuse=%s", reuse ? "enabled" : "disabled");
+    LOG_TO_I("SDL_Hook: CreateWindow(%dx%d, flags=0x%llx, vulkan=%d, hidden=%d), reuse=%s",
+             w, h, (unsigned long long) flags, isVulkan ? 1 : 0, isHidden ? 1 : 0,
+             reuse ? "enabled" : "disabled");
     if (reuse && sPrimaryWindow != NULL) {
-        return reusePrimaryWindow();
+        SDL_Window *reused = reusePrimaryWindow(w, h, isHidden, isVulkan);
+        BYTEHOOK_POP_STACK();
+        return reused;
     }
     SDL_Window *wnd = BYTEHOOK_CALL_PREV(custom_SDL_CreateWindow_Func, SDL_CreateWindow_t, title, w, h, flags);
     if (reuse && wnd != NULL) {
         sPrimaryWindow = wnd;
         sPrimaryWindowRefs = 1;
+        sPrimaryWindowIsVulkan = isVulkan;
         sdlBridgeSetPrimaryWindow(wnd);
     }
     BYTEHOOK_POP_STACK();
@@ -462,16 +588,25 @@ static SDL_Window *custom_SDL_CreateWindow_Func(const char *title, int w, int h,
 }
 
 static SDL_Window *custom_SDL_CreateWindowWithProperties_Func(uint32_t props) {
-    forceEglProfileEs();
+    bool isVulkan = isPropsVulkan(props);
+    bool isHidden = isPropsHidden(props);
+    int w = 0, h = 0;
+    getPropsSize(props, &w, &h);
+    forceEglProfileEs(isVulkan);
     const bool reuse = shouldReusePrimaryWindow();
-    LOG_TO_I("SDL_Hook: primary window reuse=%s", reuse ? "enabled" : "disabled");
+    LOG_TO_I("SDL_Hook: CreateWindowWithProperties(%dx%d, vulkan=%d, hidden=%d), reuse=%s",
+             w, h, isVulkan ? 1 : 0, isHidden ? 1 : 0,
+             reuse ? "enabled" : "disabled");
     if (reuse && sPrimaryWindow != NULL) {
-        return reusePrimaryWindow();
+        SDL_Window *reused = reusePrimaryWindow(w, h, isHidden, isVulkan);
+        BYTEHOOK_POP_STACK();
+        return reused;
     }
     SDL_Window *wnd = BYTEHOOK_CALL_PREV(custom_SDL_CreateWindowWithProperties_Func, SDL_CreateWindowWithProperties_t, props);
     if (reuse && wnd != NULL) {
         sPrimaryWindow = wnd;
         sPrimaryWindowRefs = 1;
+        sPrimaryWindowIsVulkan = isVulkan;
         sdlBridgeSetPrimaryWindow(wnd);
     }
     BYTEHOOK_POP_STACK();
@@ -484,13 +619,14 @@ static SDL_Window *custom_SDL_CreateWindowWithProperties_Func(uint32_t props) {
 // 参考 FCL-Team/FoldCraftLauncher（https://github.com/FCL-Team/FoldCraftLauncher/blob/e398181caaccf186247057dfa1ba0cf4e5cbc83e/FCL/src/main/jni/native_hooks/sdl_hook.c）
 
 typedef bool (*sdlInitSubSystem_t)(SDL_InitFlags);
-typedef SDL_Window *(*sdlCreateWindow_t)(const char *, int, int, uint32_t);
+typedef SDL_Window *(*sdlCreateWindow_t)(const char *, int, int, SDL_WindowFlags);
 typedef SDL_Window *(*sdlCreateWindowWithProperties_t)(uint32_t);
 typedef void (*sdlDestroyWindow_t)(SDL_Window *);
 typedef SDL_Window *(*sdlGetWindowFromEvent_t)(const void *);
 typedef SDL_Window *(*sdlGetWindowFromID_t)(uint32_t);
 typedef void *(*sdlLoadObject_t)(const char *);
 typedef void *(*sdlLoadFunction_t)(void *, const char *);
+typedef void *(*sdlEglGetProcAddress_t)(const char *);
 typedef void (*sdlUnloadObject_t)(void *);
 
 static sdlInitSubSystem_t realSdlInitSubSystem = NULL;
@@ -501,6 +637,7 @@ static sdlGetWindowFromEvent_t realSdlGetWindowFromEvent = NULL;
 static sdlGetWindowFromID_t realSdlGetWindowFromID = NULL;
 static sdlLoadObject_t realSdlLoadObject = NULL;
 static sdlLoadFunction_t realSdlLoadFunction = NULL;
+static sdlEglGetProcAddress_t realSdlEglGetProcAddress = NULL;
 static sdlUnloadObject_t realSdlUnloadObject = NULL;
 
 static bool proxy_SDL_InitSubSystem(SDL_InitFlags flags) {
@@ -513,25 +650,37 @@ static bool proxy_SDL_InitSubSystem(SDL_InitFlags flags) {
     return r;
 }
 
-static SDL_Window *proxy_SDL_CreateWindow(const char *title, int w, int h, uint32_t flags) {
-    forceEglProfileEs();
-    if (shouldReusePrimaryWindow() && sPrimaryWindow != NULL) return reusePrimaryWindow();
+static SDL_Window *proxy_SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags flags) {
+    bool isVulkan = (flags & SDL_WINDOW_VULKAN) != 0;
+    bool isHidden = (flags & SDL_WINDOW_HIDDEN) != 0;
+    forceEglProfileEs(isVulkan);
+    if (shouldReusePrimaryWindow() && sPrimaryWindow != NULL) {
+        return reusePrimaryWindow(w, h, isHidden, isVulkan);
+    }
     SDL_Window *window = realSdlCreateWindow(title, w, h, flags);
     if (window != NULL && shouldReusePrimaryWindow()) {
         sPrimaryWindow = window;
         sPrimaryWindowRefs = 1;
+        sPrimaryWindowIsVulkan = isVulkan;
         sdlBridgeSetPrimaryWindow(window);
     }
     return window;
 }
 
 static SDL_Window *proxy_SDL_CreateWindowWithProperties(uint32_t props) {
-    forceEglProfileEs();
-    if (shouldReusePrimaryWindow() && sPrimaryWindow != NULL) return reusePrimaryWindow();
+    bool isVulkan = isPropsVulkan(props);
+    bool isHidden = isPropsHidden(props);
+    int w = 0, h = 0;
+    getPropsSize(props, &w, &h);
+    forceEglProfileEs(isVulkan);
+    if (shouldReusePrimaryWindow() && sPrimaryWindow != NULL) {
+        return reusePrimaryWindow(w, h, isHidden, isVulkan);
+    }
     SDL_Window *window = realSdlCreateWindowWithProperties(props);
     if (window != NULL && shouldReusePrimaryWindow()) {
         sPrimaryWindow = window;
         sPrimaryWindowRefs = 1;
+        sPrimaryWindowIsVulkan = isVulkan;
         sdlBridgeSetPrimaryWindow(window);
     }
     return window;
@@ -562,18 +711,17 @@ static SDL_Window *proxy_SDL_GetWindowFromID(uint32_t id) {
 }
 
 static void *proxy_SDL_LoadObject(const char *path) {
-    if (path != NULL && strstr(path, "libvulkan") != NULL) {
-        const char *vkptr = getenv("VULKAN_PTR");
-        if (vkptr != NULL && vkptr[0] != '\0') {
-            void *handle = (void *) (uintptr_t) strtoull(vkptr, NULL, 16);
-            if (handle != NULL) return handle;
-        }
-    }
+    void *sharedVk = resolveSharedVulkanHandle(path);
+    if (sharedVk != NULL) return sharedVk;
     return realSdlLoadObject(path);
 }
 
 static void *proxy_SDL_LoadFunction(void *handle, const char *name) {
     return injectEglProxy(name, realSdlLoadFunction(handle, name));
+}
+
+static void *proxy_SDL_EGL_GetProcAddress(const char *proc) {
+    return injectEglProxy(proc, realSdlEglGetProcAddress(proc));
 }
 
 static void proxy_SDL_UnloadObject(void *handle) {
@@ -603,7 +751,7 @@ void create_sdl_hooks(bytehook_stub_t (*bytehook_hook_all_p)(const char *callee_
     bytehook_stub_t stub_SDL_UnloadObject = bytehook_hook_all_p(NULL, "SDL_UnloadObject", &custom_SDL_UnloadObject_Func, NULL, NULL);
     // 跟踪主窗口销毁并配合逻辑引用计数
     bytehook_stub_t stub_SDL_DestroyWindow = bytehook_hook_all_p(NULL, "SDL_DestroyWindow", &custom_SDL_DestroyWindow_Func, NULL, NULL);
-    LOG_TO_I("SDL_Hook: Successfully initialized SDL hooks, stubs: InitSubSystem=%p GetWindowFromEvent=%p GetWindowFromID=%p LoadFunction=%p CreateWindow=%p CreateWindowWithProps=%p LoadObject=%p UnloadObject=%p DestroyWindow=%p", stub_SDL_InitSubSystem, stub_SDL_GetWindowFromEvent, stub_SDL_GetWindowFromID, stub_SDL_LoadFunction, stub_SDL_CreateWindow, stub_SDL_CreateWindowWithProperties, stub_SDL_LoadObject, stub_SDL_UnloadObject, stub_SDL_DestroyWindow);
+    LOG_TO_I("SDL_Hook: Successfully initialized SDL hooks, stubs: InitSubSystem=%p GetWindowFromEvent=%p GetWindowFromID=%p LoadFunction=%p EGLGetProcAddress=%p CreateWindow=%p CreateWindowWithProps=%p LoadObject=%p UnloadObject=%p DestroyWindow=%p", stub_SDL_InitSubSystem, stub_SDL_GetWindowFromEvent, stub_SDL_GetWindowFromID, stub_SDL_LoadFunction, stub_SDL_EGLGetProcAddress, stub_SDL_CreateWindow, stub_SDL_CreateWindowWithProperties, stub_SDL_LoadObject, stub_SDL_UnloadObject, stub_SDL_DestroyWindow);
 }
 
 // 将 dlsym 解析出的 SDL 符号替换为代理；NULL 表示不拦截
@@ -639,6 +787,10 @@ void *sdlDlsymProxy(const char *symbol, void *real) {
     if (strcmp(symbol, "SDL_LoadFunction") == 0) {
         if (realSdlLoadFunction == NULL) realSdlLoadFunction = (sdlLoadFunction_t) real;
         return (void *) proxy_SDL_LoadFunction;
+    }
+    if (strcmp(symbol, "SDL_EGL_GetProcAddress") == 0) {
+        if (realSdlEglGetProcAddress == NULL) realSdlEglGetProcAddress = (sdlEglGetProcAddress_t) real;
+        return (void *) proxy_SDL_EGL_GetProcAddress;
     }
     if (strcmp(symbol, "SDL_UnloadObject") == 0) {
         if (realSdlUnloadObject == NULL) realSdlUnloadObject = (sdlUnloadObject_t) real;

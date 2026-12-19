@@ -59,6 +59,7 @@ import com.movtery.zalithlauncher.utils.device.VulkanCheckRequest
 import com.movtery.zalithlauncher.utils.device.VulkanDependency
 import com.movtery.zalithlauncher.utils.device.VulkanRequirements
 import com.movtery.zalithlauncher.utils.device.profileSupport
+import com.movtery.zalithlauncher.utils.device.supportFor
 import com.movtery.zalithlauncher.utils.device.supports
 
 @Composable
@@ -168,6 +169,12 @@ fun VulkanChecker(
 
                                         //版本号
                                         Text(stringResource(R.string.game_vulkan_check_version, data.versionString))
+                                        if (data.deviceName.isNotBlank()) {
+                                            Text(text = "GPU: ${data.deviceName}")
+                                        }
+                                        if (data.driverName.isNotBlank() || data.driverInfo.isNotBlank()) {
+                                            Text(text = "Driver Info: ${data.driverSummary}")
+                                        }
                                         // 实际使用的驱动
                                         if (operation.usedCustomDriver) {
                                             val driverName = operation.driverName ?: stringResource(R.string.game_vulkan_check_driver_system)
@@ -184,6 +191,18 @@ fun VulkanChecker(
                                                     Text(
                                                         modifier = Modifier.alpha(0.8f),
                                                         text = stringResource(R.string.game_vulkan_check_driver_fallback, name)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        val sampleDiagnostics = data.supportFor("26.3").diagnostics
+                                        if (sampleDiagnostics.isNotEmpty()) {
+                                            TextGroup(text = "Diagnostics (MC 26.3)") {
+                                                sampleDiagnostics.forEach { issue ->
+                                                    Text(
+                                                        text = "[${issue.category.displayName}] ${issue.name}: ${issue.detail}",
+                                                        color = MaterialTheme.colorScheme.error
                                                     )
                                                 }
                                             }

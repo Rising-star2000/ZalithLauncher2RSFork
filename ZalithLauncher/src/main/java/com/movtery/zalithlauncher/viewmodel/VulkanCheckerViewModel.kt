@@ -169,6 +169,13 @@ class VulkanCheckerViewModel: ViewModel() {
         return if (useCustomDriver) driver.gpu.id else ""
     }
 
+    suspend fun checkCapabilities(request: VulkanCheckRequest): VulkanCapabilities? {
+        return mutex.withLock {
+            val driver = DriverPluginManager.getDriver(request.driverId)
+            doCheck(request.useCustomDriver, driver)
+        }
+    }
+
     private suspend fun doCheck(useCustomDriver: Boolean, driver: Driver): VulkanCapabilities? {
         return withContext(Dispatchers.IO) {
             VulkanChecker.checkCapabilities(

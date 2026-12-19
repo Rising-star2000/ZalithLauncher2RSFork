@@ -1670,4 +1670,24 @@
     <string name="note_weaver_wet">湿度</string>
     <string name="note_weaver_room_size">房间大小</string>
     <string name="note_weaver_damping">阻尼</string>
+    <string name="settings_renderer_backend_mode_title">图形后端选择模式</string>
+    <string name="settings_renderer_backend_mode_auto">自动（推荐）</string>
+    <string name="settings_renderer_backend_mode_auto_summary">自动检测 GPU、Vulkan 和 OpenGL ES 能力，选择已验证兼容的后端并在启动失败/黑屏时自动回退</string>
+    <string name="settings_renderer_backend_mode_manual">手动</string>
+    <string name="settings_renderer_backend_mode_manual_summary">使用你手动选择的图形 API、渲染器与 Vulkan 驱动，并在不兼容时给出提示</string>
+    <string name="settings_renderer_mali_profile_title">联发科 / Mali 优化配置档</string>
+    <string name="settings_renderer_mali_profile_auto">自动</string>
+    <string name="settings_renderer_mali_profile_auto_summary">在 ARM Mali / Immortalis GPU 上自动应用均衡兼容配置，非 Mali 设备保持默认</string>
+    <string name="settings_renderer_mali_profile_balanced">均衡</string>
+    <string name="settings_renderer_mali_profile_balanced_summary">默认启用 ANGLE-on-Vulkan、深度清除修复、Mali 安全 MultiDraw 顺序、64 MiB 着色器缓存与 G1GC 帧 pacing</string>
+    <string name="settings_renderer_mali_profile_performance">性能</string>
+    <string name="settings_renderer_mali_profile_performance_summary">包含均衡模式全部兼容修复，并提升至 128 MiB 着色器缓存与 FSR1 质量档</string>
+    <string name="settings_renderer_mali_profile_off">关闭</string>
+    <string name="settings_renderer_mali_profile_off_summary">禁用 Mali 专属默认项，完全使用上游渲染器默认值</string>
+    <string name="settings_renderer_diagnostics_title">图形兼容性诊断</string>
+    <string name="settings_renderer_diagnostics_summary">查看 GPU、Vulkan、OpenGL ES 能力报告、后端评估矩阵，并复制完整诊断日志</string>
+    <string name="settings_renderer_diagnostics_copy">复制报告</string>
+    <string name="settings_renderer_diagnostics_copied">图形诊断报告已复制到剪贴板</string>
+    <string name="settings_renderer_diagnostics_reset_fallback">重置回退记录</string>
+    <string name="settings_renderer_diagnostics_history_cleared">已清除后端回退历史记录</string>
 </resources>

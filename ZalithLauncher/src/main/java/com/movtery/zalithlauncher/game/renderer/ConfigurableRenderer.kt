@@ -38,6 +38,13 @@ interface ConfigurableRenderer : RendererInterface {
     @WorkerThread
     fun getConfiguredEnv(config: ResolvedRendererConfig): Map<String, String> = config.environment
 
+    @WorkerThread
+    fun getConfiguredEnv(
+        config: ResolvedRendererConfig,
+        version: Version,
+        userExplicitKeys: Set<String>
+    ): Map<String, String> = getConfiguredEnv(config)
+
     override fun getRendererEnv(): Lazy<Map<String, String>> = lazy {
         getConfiguredEnv(resolveRendererConfig(getUniqueIdentifier(), configSpec))
     }
@@ -62,9 +69,13 @@ fun prepareRendererLaunchConfig(renderer: ConfigurableRenderer, version: Version
         VersionRendererConfigStore(version.getVersionPath(), Renderers.getLegacyRendererIds())
             .apply { removeStaleEntries(rendererId, renderer.configSpec) }
     } else null
+    val explicitKeys = buildSet {
+        addAll(GlobalRendererConfigStore.keys(rendererId))
+        versionStore?.keys(rendererId)?.let(::addAll)
+    }
     val config = resolveRendererConfig(rendererId, renderer.configSpec, versionStore)
     return RendererLaunchConfig(
-        environment = renderer.getConfiguredEnv(config),
+        environment = renderer.getConfiguredEnv(config, version, explicitKeys),
         sfpewLayerEnabled = config.sfpewLayerEnabled
     )
 }

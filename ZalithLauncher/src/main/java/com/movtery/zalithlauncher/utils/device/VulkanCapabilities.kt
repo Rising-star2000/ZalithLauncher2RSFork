@@ -36,7 +36,13 @@ data class VulkanCapabilities(
     val apiVersionPatch: Int,
     val extensions: List<String>,
     val features: Map<String, Boolean>,
-    val usedCustomDriver: Boolean = false
+    val usedCustomDriver: Boolean = false,
+    val deviceName: String = "",
+    val vendorId: Int = 0,
+    val deviceId: Int = 0,
+    val driverVersion: Int = 0,
+    val driverName: String = "",
+    val driverInfo: String = ""
 ) {
     /** Vulkan 版本字符串 */
     val versionString: String
@@ -45,6 +51,27 @@ data class VulkanCapabilities(
     /** 检查 Vulkan 版本是否至少为 1.2 */
     val isVersionSupported: Boolean
         get() = apiVersionMajor > 1 || (apiVersionMajor == 1 && apiVersionMinor >= 2)
+
+    /** 检查 Vulkan 版本是否至少为 1.3 */
+    val isVulkan13OrHigher: Boolean
+        get() = apiVersionMajor > 1 || (apiVersionMajor == 1 && apiVersionMinor >= 3)
+
+    /** 检查 Vulkan 版本是否至少为 1.4 */
+    val isVulkan14OrHigher: Boolean
+        get() = apiVersionMajor > 1 || (apiVersionMajor == 1 && apiVersionMinor >= 4)
+
+    /** 格式化的驱动描述 */
+    val driverSummary: String
+        get() = buildString {
+            if (driverName.isNotBlank()) append(driverName)
+            if (driverInfo.isNotBlank()) {
+                if (isNotEmpty()) append(" — ")
+                append(driverInfo)
+            }
+            if (isEmpty()) {
+                append(if (usedCustomDriver) "Custom driver" else "System driver")
+            }
+        }
 }
 
 @Keep
