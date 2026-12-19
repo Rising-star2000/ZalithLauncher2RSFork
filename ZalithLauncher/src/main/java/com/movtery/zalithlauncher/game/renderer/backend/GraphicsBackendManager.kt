@@ -473,9 +473,9 @@ object GraphicsBackendManager {
         val glesNote = gles?.let { "OpenGL ES ${it.versionString}" } ?: "OpenGL ES 3.x"
         val reason = when {
             isMali && is26_3Plus ->
-                "Verified OpenGL fallback for Mali ($glesNote): uses ANGLE-on-Vulkan, ES 3.2 clamping, and bypasses SFPEW."
+                "Verified OpenGL fallback for Mali ($glesNote): uses Desktop OpenGL 4.0 over ANGLE-on-Vulkan and bypasses SFPEW."
             is26_3Plus ->
-                "Verified OpenGL backend for Minecraft $normalizedVer ($glesNote) with ES 3.2 clamping and SFPEW bypassed."
+                "Verified OpenGL backend for Minecraft $normalizedVer ($glesNote) using Desktop OpenGL 4.0 with SFPEW bypassed."
             else ->
                 "Compatible OpenGL backend ($glesNote) for Minecraft $normalizedVer."
         }
@@ -546,11 +546,31 @@ object GraphicsBackendManager {
         )
     }
 
+    private fun isLegacyGl2OnlyRenderer(renderer: RendererCandidate): Boolean {
+        if (renderer.rendererId.startsWith("opengles2", ignoreCase = true)) return true
+        val nameLower = renderer.name.lowercase()
+        val libLower = renderer.library.lowercase()
+        return nameLower.contains("gl4es") || nameLower.contains("holy") ||
+            libLower.contains("gl4es") || libLower.contains("holy")
+    }
+
     private fun evaluateLegacyRenderer(
         renderer: RendererCandidate,
         input: BackendEvaluationInput,
         normalizedVer: String
     ): BackendEvaluation {
+        if (!normalizedVer.isLowerVer("26.2") && isLegacyGl2OnlyRenderer(renderer)) {
+            return BackendEvaluation(
+                kind = GraphicsBackendKind.LEGACY_GLES,
+                displayName = renderer.name,
+                rendererId = renderer.uniqueId,
+                driverId = null,
+                graphicsApi = GraphicsApi.OPENGL,
+                status = BackendCompatibilityStatus.INCOMPATIBLE,
+                reason = "Minecraft $normalizedVer requires OpenGL 3.3 Core Profile; ${renderer.name} only provides OpenGL 2.x / GLES 2.0.",
+                priority = 0
+            )
+        }
         if (!isRendererVersionCompatible(renderer, normalizedVer)) {
             return BackendEvaluation(
                 kind = GraphicsBackendKind.LEGACY_GLES,
@@ -671,7 +691,7 @@ object GraphicsBackendManager {
             add("Sodium detected on Mali GPU: ANGLE-on-Vulkan backend is recommended to avoid native GLES shader compilation errors.")
         }
         if (mods.hasFabricApi && gpuProfile?.isMaliFamily == true && !normalizedVer.isLowerVer("26.3")) {
-            add("Fabric API detected on Minecraft $normalizedVer (Mali GPU): ensure ES 3.2 clamping and SFPEW bypass are active.")
+            add("Fabric API detected on Minecraft $normalizedVer (Mali GPU): ensure Desktop OpenGL 4.0 and SFPEW bypass are active.")
         }
     }
 

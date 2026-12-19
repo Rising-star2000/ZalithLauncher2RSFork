@@ -330,4 +330,56 @@ class GraphicsBackendManagerTest {
         assertNotNull(resolution.fatalErrorMessage)
         assertTrue(resolution.fatalErrorMessage!!.contains("No compatible graphics backend"))
     }
+
+    @Test
+    fun legacyGl4esPluginsAreIncompatibleForMc26_3() {
+        val holyGl4es = RendererCandidate(
+            uniqueId = "plugin-holy-gl4es",
+            rendererId = "opengles2_holy",
+            name = "Holy-GL4ES(Legacy/旧版)",
+            library = "libgl4es_114.so",
+            isPlugin = true,
+            mesaBased = false,
+            needsZinkDriverOverride = false,
+            minMCVersion = null,
+            maxMCVersion = null
+        )
+        val gl4esPlus = RendererCandidate(
+            uniqueId = "plugin-gl4es-plus",
+            rendererId = "custom_gl4es_plus",
+            name = "GL4ES Plus",
+            library = "libgl4es_plus.so",
+            isPlugin = true,
+            mesaBased = false,
+            needsZinkDriverOverride = false,
+            minMCVersion = null,
+            maxMCVersion = null
+        )
+        val resolution = GraphicsBackendManager.resolve(
+            BackendEvaluationInput(
+                mcVersion = "26.3",
+                hasVulkanBackend = true,
+                mode = BackendSelectionMode.AUTO,
+                requestedGraphicsApi = GraphicsApi.DEFAULT,
+                requestedRendererId = holyGl4es.uniqueId,
+                requestedDriverId = "default",
+                requestedPreferSystemDriver = true,
+                gpuProfile = maliG615,
+                glesCapabilities = gles32,
+                systemVulkanCaps = maliStockVk,
+                customVulkanCaps = null,
+                customDriver = null,
+                renderers = defaultRenderers + listOf(holyGl4es, gl4esPlus)
+            )
+        )
+        assertEquals(GraphicsBackendKind.MOBILEGLUES_OPENGL, resolution.selected?.kind)
+        assertEquals(
+            BackendCompatibilityStatus.INCOMPATIBLE,
+            resolution.evaluations.first { it.rendererId == holyGl4es.uniqueId }.status
+        )
+        assertEquals(
+            BackendCompatibilityStatus.INCOMPATIBLE,
+            resolution.evaluations.first { it.rendererId == gl4esPlus.uniqueId }.status
+        )
+    }
 }

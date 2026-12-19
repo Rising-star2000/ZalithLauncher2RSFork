@@ -137,7 +137,7 @@ object GraphicsDiagnosticsExporter {
             return
         }
         appendLine("API Version: ${caps.versionString}")
-        appendLine("Device: ${caps.deviceName.ifBlank { "unknown" }} (vendor=0x${caps.vendorId.toString(16)}, device=0x${caps.deviceId.toString(16)})")
+        appendLine("Device: ${caps.deviceName.ifBlank { "unknown" }} (vendor=0x${caps.vendorId.toUInt().toString(16)}, device=0x${caps.deviceId.toUInt().toString(16)})")
         appendLine("Driver: ${caps.driverSummary} (custom=${caps.usedCustomDriver})")
         val support = caps.supportFor(mcVersion)
         appendLine("Minecraft $mcVersion Supported: ${support.isSupported}")

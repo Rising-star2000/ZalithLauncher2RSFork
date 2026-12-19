@@ -26,6 +26,8 @@ import com.movtery.zalithlauncher.utils.logging.Logger
 
 private const val TAG = "LaunchDiagnosticsTracker"
 private const val KEY_BACKEND_LAUNCH_HISTORY = "backendLaunchHistory"
+private const val KEY_TRACKER_SCHEMA_VERSION = "backendLaunchHistorySchemaVersion"
+private const val TRACKER_SCHEMA_VERSION = 2
 
 @Keep
 data class BackendLaunchRecord(
@@ -44,7 +46,22 @@ data class BackendLaunchRecord(
  * fall back to the next compatible backend if a previous launch crashed or showed a black screen.
  */
 object LaunchDiagnosticsTracker {
+    private fun ensureSchemaUpToDate() {
+        val mmkv = launcherMMKV()
+        val storedVersion = mmkv.getInt(KEY_TRACKER_SCHEMA_VERSION, 0)
+        if (storedVersion != TRACKER_SCHEMA_VERSION) {
+            mmkv.remove(KEY_BACKEND_LAUNCH_HISTORY)
+                .putInt(KEY_TRACKER_SCHEMA_VERSION, TRACKER_SCHEMA_VERSION)
+                .apply()
+            Logger.info(
+                TAG,
+                "Cleared stale backend launch history (schema $storedVersion -> $TRACKER_SCHEMA_VERSION)"
+            )
+        }
+    }
+
     private fun loadAll(): MutableMap<String, MutableList<BackendLaunchRecord>> {
+        ensureSchemaUpToDate()
         val json = launcherMMKV().getString(KEY_BACKEND_LAUNCH_HISTORY, null) ?: return mutableMapOf()
         return runCatching {
             val type = object : TypeToken<MutableMap<String, MutableList<BackendLaunchRecord>>>() {}.type

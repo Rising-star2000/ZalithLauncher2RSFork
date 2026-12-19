@@ -11,6 +11,7 @@
 #include <bytehook.h>
 #include <dlfcn.h>
 #include <jni.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -86,14 +87,31 @@ typedef EGLBoolean (*eglSwapBuffers_t)(EGLDisplay dpy, void *surface);
 typedef EGLint (*eglGetError_t)(void);
 
 // EGL/egl.h 与 EGL/eglext.h 中 hook 所需的常量
+#define EGL_BUFFER_SIZE       0x3020
+#define EGL_ALPHA_SIZE        0x3021
+#define EGL_BLUE_SIZE         0x3022
+#define EGL_GREEN_SIZE        0x3023
+#define EGL_RED_SIZE          0x3024
+#define EGL_DEPTH_SIZE        0x3025
+#define EGL_STENCIL_SIZE      0x3026
+#define EGL_CONFIG_CAVEAT     0x3027
+#define EGL_NATIVE_VISUAL_ID  0x302E
+#define EGL_SAMPLES           0x3031
+#define EGL_SAMPLE_BUFFERS    0x3032
+#define EGL_SURFACE_TYPE      0x3033
 #define EGL_NONE              0x3038
 #define EGL_RENDERABLE_TYPE   0x3040
+#define EGL_CONFORMANT        0x3042
+#define EGL_WINDOW_BIT        0x0004
 #define EGL_OPENGL_BIT        0x0008
 #define EGL_OPENGL_ES2_BIT    0x0004
 #define EGL_OPENGL_ES3_BIT    0x0040
 #define EGL_CONTEXT_CLIENT_VERSION    0x3098
 #define EGL_CONTEXT_MAJOR_VERSION_KHR 0x3098
 #define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
+#define EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR            0x30FD
+#define EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR        0x00000001
+#define EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR 0x00000002
 
 #define SDL_GL_CONTEXT_MAJOR_VERSION 17
 #define SDL_GL_CONTEXT_MINOR_VERSION 18
@@ -133,29 +151,100 @@ static SDL_Window *custom_SDL_GetWindowFromID_Func(uint32_t id) {
 
 // --- 移动 ES 渲染器的 EGL 兼容 ---
 
-// 宿主拒绝原始 config 后，将不兼容的 renderable type 归一化为 ES2
-static EGLBoolean normalizeEglChooseConfigList(const EGLint *attrib_list, EGLint *fixed, int cap) {
+static bool isMobileGluesEgl(void) {
+    const char *egl = getenv("POJAVEXEC_EGL");
+    if (egl == NULL) return false;
+    const char *base = strrchr(egl, '/');
+    return strcmp(base != NULL ? base + 1 : egl, "libmobileglues.so") == 0;
+}
+
+static bool isSfpewLayerEnabled(void) {
+    const char *val = getenv("SFPEW_LAYER");
+    return val != NULL && strcmp(val, "1") == 0;
+}
+
+// MobileGlues 2.x 在关闭 SFPEW 时原生支持 Desktop OpenGL (EGL_OPENGL_API)，
+// 此时必须保留 Desktop GL 请求，否则 libSDL3 会调用 eglBindAPI(EGL_OPENGL_ES_API)
+// 导致 glGetIntegerv 返回 Mali/ANGLE 的 ES 3.2 而被 MC 26.3 拒绝。
+static bool isMobileGluesDesktopGl(void) {
+    return isMobileGluesEgl() && !isSfpewLayerEnabled();
+}
+
+// GLES 兼容仅用于移动 ES 渲染器，桌面 GL、OSMesa 以及未开启 SFPEW 的 MobileGlues 保持原始请求
+static bool sdlGlesCompatEnabled(void) {
+    if (isMobileGluesDesktopGl()) return false;
+    const char *renderer = getenv("POJAV_RENDERER");
+    if (renderer == NULL) return isMobileGluesEgl();
+    if (strstr(renderer, "desktopgl") != NULL) return false;
+    if (strncmp(renderer, "gallium_", 8) == 0) return false; // OSMesa 系
+    if (strcmp(renderer, "custom_gallium") == 0 || strcmp(renderer, "vulkan_zink") == 0) return false;
+    if (strncmp(renderer, "opengles", 8) == 0) return true; // 内置 GL4ES/NGGL4ES
+    return isMobileGluesEgl(); // MobileGlues (SFPEW 路径)
+}
+
+// 使用渲染器声明的 ES 主版本，避免桌面 GL 版本直接进入 ES 请求
+static int sdlGlesMajorVersion(void) {
+    const char *value = getenv("LIBGL_ES");
+    int version = value != NULL ? (int) strtol(value, NULL, 0) : 2;
+    return version >= 2 && version <= 3 ? version : 2;
+}
+
+static void logEglAttribs(const char *prefix, const EGLint *attrib_list) {
+    if (attrib_list == NULL) {
+        LOG_TO_W("%s: (null)", prefix);
+        return;
+    }
+    char buf[512];
+    int pos = 0;
+    for (int i = 0; i < 62 && pos < (int) sizeof(buf) - 32; i += 2) {
+        EGLint attr = attrib_list[i];
+        if (attr == EGL_NONE) break;
+        EGLint val = attrib_list[i + 1];
+        int written = snprintf(buf + pos, sizeof(buf) - (size_t) pos, "%s0x%04x=0x%x",
+                               pos > 0 ? ", " : "", (unsigned int) attr, (unsigned int) val);
+        if (written <= 0 || pos + written >= (int) sizeof(buf)) break;
+        pos += written;
+    }
+    LOG_TO_W("%s: {%s}", prefix, buf);
+}
+
+// 宿主拒绝原始 config 后，将不兼容的 renderable type 归一化为目标 bit
+static EGLBoolean rewriteEglConfigRenderable(const EGLint *attrib_list, EGLint *fixed, int cap,
+                                             EGLint targetRenderable, bool relaxStrictAttrs) {
     if (attrib_list == NULL) return 0;
     int n = 0;
-    for (int i = 0; n < cap - 2; i += 2) {
+    bool hasRenderable = false;
+    for (int i = 0; n < cap - 4; i += 2) {
         EGLint attr = attrib_list[i];
         EGLint val = attrib_list[i + 1];
-        if (attr == EGL_NONE) {
-            fixed[n] = EGL_NONE;
-            fixed[n + 1] = 0;
-            n += 2;
-            break;
-        }
-        if (attr == EGL_RENDERABLE_TYPE) {
-            if ((val & (EGL_OPENGL_ES3_BIT | EGL_OPENGL_BIT)) != 0 && (val & EGL_OPENGL_ES2_BIT) == 0) {
-                val = (val & ~(EGL_OPENGL_ES3_BIT | EGL_OPENGL_BIT)) | EGL_OPENGL_ES2_BIT;
+        if (attr == EGL_NONE) break;
+        if (relaxStrictAttrs) {
+            if (attr == EGL_SAMPLES || attr == EGL_SAMPLE_BUFFERS ||
+                attr == EGL_BUFFER_SIZE || attr == EGL_NATIVE_VISUAL_ID ||
+                attr == EGL_CONFORMANT || attr == EGL_CONFIG_CAVEAT ||
+                attr == EGL_STENCIL_SIZE) {
+                continue;
+            }
+            if (attr == EGL_DEPTH_SIZE && val > 16) {
+                val = 16;
             }
         }
-        fixed[n] = attr;
-        fixed[n + 1] = val;
-        n += 2;
+        if (attr == EGL_RENDERABLE_TYPE) {
+            hasRenderable = true;
+            if (targetRenderable != 0) {
+                val = targetRenderable;
+            }
+        }
+        fixed[n++] = attr;
+        fixed[n++] = val;
     }
-    return n > 0;
+    if (!hasRenderable && targetRenderable != 0 && n < cap - 4) {
+        fixed[n++] = EGL_RENDERABLE_TYPE;
+        fixed[n++] = targetRenderable;
+    }
+    fixed[n++] = EGL_NONE;
+    fixed[n++] = 0;
+    return n >= 2;
 }
 
 // 生成去除 KHR 版本属性的兼容重试表，并返回请求的主版本号
@@ -188,31 +277,6 @@ static int normalizeEglContextAttribs(const EGLint *attrib_list, EGLint *fixed, 
     return version;
 }
 
-static bool isMobileGluesEgl(void) {
-    const char *egl = getenv("POJAVEXEC_EGL");
-    if (egl == NULL) return false;
-    const char *base = strrchr(egl, '/');
-    return strcmp(base != NULL ? base + 1 : egl, "libmobileglues.so") == 0;
-}
-
-// GLES 兼容仅用于移动 ES 渲染器，桌面 GL 和 OSMesa 保持原始请求
-static bool sdlGlesCompatEnabled(void) {
-    const char *renderer = getenv("POJAV_RENDERER");
-    if (renderer == NULL) return isMobileGluesEgl();
-    if (strstr(renderer, "desktopgl") != NULL) return false;
-    if (strncmp(renderer, "gallium_", 8) == 0) return false; // OSMesa 系
-    if (strcmp(renderer, "custom_gallium") == 0 || strcmp(renderer, "vulkan_zink") == 0) return false;
-    if (strncmp(renderer, "opengles", 8) == 0) return true; // 内置 GL4ES/NGGL4ES
-    return isMobileGluesEgl(); // MobileGlues
-}
-
-// 使用渲染器声明的 ES 主版本，避免桌面 GL 版本直接进入 ES 请求
-static int sdlGlesMajorVersion(void) {
-    const char *value = getenv("LIBGL_ES");
-    int version = value != NULL ? (int) strtol(value, NULL, 0) : 2;
-    return version >= 2 && version <= 3 ? version : 2;
-}
-
 static bool sForcedEsProfile = false;
 
 static bool shouldReusePrimaryWindow(void) {
@@ -237,7 +301,40 @@ static void *proxyEglCreateContext(EGLDisplay dpy, EGLConfig config, void *share
     }
 
     void *ctx = sOrigEglCreateContext(dpy, config, share, attrib_list);
-    if (ctx != NULL || !sdlGlesCompatEnabled()) return ctx;
+    if (ctx != NULL) return ctx;
+
+    EGLint err = sOrigEglGetError != NULL ? sOrigEglGetError() : -1;
+    LOG_TO_W("SDL_Hook: eglCreateContext failed (err=0x%04x, mgDesktop=%d, glesCompat=%d)",
+             err, isMobileGluesDesktopGl() ? 1 : 0, sdlGlesCompatEnabled() ? 1 : 0);
+    logEglAttribs("SDL_Hook: failed eglCreateContext attribs", attrib_list);
+
+    if (isMobileGluesDesktopGl() && attrib_list != NULL) {
+        EGLint coreFixed[64];
+        int n = 0;
+        bool replacedCompat = false;
+        for (int i = 0; n < 62; i += 2) {
+            EGLint attr = attrib_list[i];
+            if (attr == EGL_NONE) break;
+            EGLint val = attrib_list[i + 1];
+            if (attr == EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR &&
+                (val & EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR) != 0) {
+                val = EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR;
+                replacedCompat = true;
+            }
+            coreFixed[n++] = attr;
+            coreFixed[n++] = val;
+        }
+        coreFixed[n++] = EGL_NONE;
+        coreFixed[n++] = 0;
+        if (replacedCompat) {
+            LOG_TO_W("SDL_Hook: retrying MobileGlues eglCreateContext with Core Profile mask");
+            ctx = sOrigEglCreateContext(dpy, config, share, coreFixed);
+            if (ctx != NULL) return ctx;
+        }
+        return NULL;
+    }
+
+    if (!sdlGlesCompatEnabled()) return NULL;
 
     bool esSemantics = sForcedEsProfile;
     EGLint fixed[64];
@@ -255,6 +352,21 @@ static void *proxyEglCreateContext(EGLDisplay dpy, EGLConfig config, void *share
     return sOrigEglCreateContext(dpy, config, share, fallback);
 }
 
+static EGLBoolean tryEglChooseConfigStage(EGLDisplay dpy, const EGLint *attribs, EGLConfig *configs,
+                                           EGLint config_size, EGLint *num_config, const char *stageLabel) {
+    EGLint fallbackCount = 0;
+    EGLBoolean fallbackResult = sOrigEglChooseConfig(dpy, attribs, configs, config_size, &fallbackCount);
+    if (fallbackResult && fallbackCount > 0) {
+        if (num_config != NULL) *num_config = fallbackCount;
+        LOG_TO_W("SDL_Hook: eglChooseConfig %s succeeded (count=%d)", stageLabel, fallbackCount);
+        return 1;
+    }
+    EGLint err = sOrigEglGetError != NULL ? sOrigEglGetError() : -1;
+    LOG_TO_W("SDL_Hook: eglChooseConfig %s failed (result=%d count=%d err=0x%04x)",
+             stageLabel, fallbackResult, fallbackCount, err);
+    return 0;
+}
+
 static EGLBoolean proxyEglChooseConfig(EGLDisplay dpy, const EGLint *attrib_list, EGLConfig *configs,
                                        EGLint config_size, EGLint *num_config) {
     if (sOrigEglChooseConfig == NULL) {
@@ -264,15 +376,55 @@ static EGLBoolean proxyEglChooseConfig(EGLDisplay dpy, const EGLint *attrib_list
 
     EGLBoolean result = sOrigEglChooseConfig(dpy, attrib_list, configs, config_size, num_config);
     if (result && num_config != NULL && *num_config > 0) return result;
-    if (!sdlGlesCompatEnabled()) return result; // 兼容重试仅用于移动 ES 渲染器
+
+    EGLint initErr = sOrigEglGetError != NULL ? sOrigEglGetError() : -1;
+    LOG_TO_W("SDL_Hook: initial eglChooseConfig failed (result=%d count=%d err=0x%04x, mgDesktop=%d, glesCompat=%d)",
+             result, num_config != NULL ? *num_config : -1, initErr,
+             isMobileGluesDesktopGl() ? 1 : 0, sdlGlesCompatEnabled() ? 1 : 0);
+    logEglAttribs("SDL_Hook: requested eglChooseConfig attribs", attrib_list);
 
     EGLint fixed[64];
-    if (!normalizeEglChooseConfigList(attrib_list, fixed, 64)) return result;
-    EGLint fallbackCount = 0;
-    EGLBoolean fallbackResult = sOrigEglChooseConfig(dpy, fixed, configs, config_size, &fallbackCount);
-    if (fallbackResult && num_config != NULL) *num_config = fallbackCount;
-    LOG_TO_W("SDL_Hook: eglChooseConfig compatibility fallback result=%d count=%d", fallbackResult, fallbackCount);
-    return fallbackResult;
+    const bool mgDesktop = isMobileGluesDesktopGl();
+    const EGLint preferredBits[2] = {
+        mgDesktop ? EGL_OPENGL_BIT : (sdlGlesMajorVersion() >= 3 ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT),
+        mgDesktop ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT
+    };
+
+    // Stage 1: rewrite EGL_RENDERABLE_TYPE only
+    for (int i = 0; i < 2; i++) {
+        if (rewriteEglConfigRenderable(attrib_list, fixed, 64, preferredBits[i], false) &&
+            tryEglChooseConfigStage(dpy, fixed, configs, config_size, num_config,
+                                    i == 0 ? "stage1-renderable-primary" : "stage1-renderable-secondary")) {
+            return 1;
+        }
+    }
+
+    // Stage 2: relax strict attributes (samples, stencil, buffer size, native visual, conformant, caveat, depth > 16)
+    for (int i = 0; i < 2; i++) {
+        if (rewriteEglConfigRenderable(attrib_list, fixed, 64, preferredBits[i], true) &&
+            tryEglChooseConfigStage(dpy, fixed, configs, config_size, num_config,
+                                    i == 0 ? "stage2-relaxed-primary" : "stage2-relaxed-secondary")) {
+            return 1;
+        }
+    }
+
+    // Stage 3: minimal RGB888 window config last resort
+    for (int i = 0; i < 2; i++) {
+        EGLint minimal[] = {
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_RENDERABLE_TYPE, preferredBits[i],
+            EGL_NONE
+        };
+        if (tryEglChooseConfigStage(dpy, minimal, configs, config_size, num_config,
+                                    i == 0 ? "stage3-minimal-primary" : "stage3-minimal-secondary")) {
+            return 1;
+        }
+    }
+
+    return result;
 }
 
 static EGLBoolean proxyEglSwapBuffers(EGLDisplay dpy, void *surface) {
@@ -493,7 +645,10 @@ static void forceEglProfileEs(bool isVulkanWindow) {
         LOG_TO_I("SDL_Hook: Vulkan window requested, skipping GLES attribute override");
         return;
     }
-    if (!sdlGlesCompatEnabled()) return;
+    if (!sdlGlesCompatEnabled()) {
+        sForcedEsProfile = false;
+        return;
+    }
     void *sdlLib = dlopen("libSDL3.so", RTLD_NOLOAD);
     SET_DLSYM_PTR(sdlLib, SDL_GL_SetAttribute);
     SET_DLSYM_PTR(sdlLib, SDL_GL_GetAttribute);
@@ -505,18 +660,6 @@ static void forceEglProfileEs(bool isVulkanWindow) {
 
     if (majorVersion == 2) {
         SDL_GL_SetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    } else if (majorVersion == 3) {
-        // 防止桌面 OpenGL 3.3 / 4.6 请求的次版本号泄漏为非法的 OpenGL ES 3.3 / 3.6
-        int minorVersion = 0;
-        if (SDL_GL_GetAttribute_p != NULL &&
-            SDL_GL_GetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, &minorVersion)) {
-            if (minorVersion < 0 || minorVersion > 2) {
-                LOG_TO_I("SDL_Hook: clamped ES 3.%d request to ES 3.2", minorVersion);
-                SDL_GL_SetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, 2);
-            }
-        } else {
-            SDL_GL_SetAttribute_p(SDL_GL_CONTEXT_MINOR_VERSION, 2);
-        }
     }
 
     // GLES 不使用桌面 core profile 的 forward-compatible 标志，其余请求保持不变
