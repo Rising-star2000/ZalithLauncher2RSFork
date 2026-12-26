@@ -98,7 +98,7 @@ class GameLauncher(
     private val usingAccount = if (version.offlineAccountLogin) {
         //使用临时离线账号启动游戏
         config.account.copy(
-            accountType = AccountType.LOCAL.tag
+            accountType = AccountType.Local
         )
     } else {
         config.account
@@ -369,7 +369,7 @@ class GameLauncher(
         appendInfo("Game Path: ${version.getGameDir().absolutePath} (Isolation: ${version.isIsolation()})")
         appendInfo("Custom Java arguments: $javaArguments")
         appendInfo("Java Runtime: $javaRuntime")
-        appendInfo("Account: ${usingAccount.username} (${usingAccount.accountType})")
+        appendInfo("Account: ${usingAccount.username} (${usingAccount.accountType?.tag})")
 
         val glesCaps = com.movtery.zalithlauncher.utils.device.OpenGlesChecker.checkCapabilities()
         val gpuProfile = com.movtery.zalithlauncher.utils.device.DeviceGpuProfile.detect(glesCaps)
